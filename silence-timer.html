@@ -9,7 +9,8 @@
   video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
   #fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(180,0,0,0.45); pointer-events: none; transition: height 0.1s; }
   #timer { position: absolute; top: 20px; left: 20px; font-size: 42px; font-weight: bold; text-shadow: 0 0 8px #000; }
-  #status { position: absolute; top: 70px; left: 20px; font-size: 24px; color: #0ff; }
+  #total { position: absolute; top: 70px; left: 20px; font-size: 22px; color: #ccc; text-shadow: 0 0 6px #000; }
+  #status { position: absolute; top: 105px; left: 20px; font-size: 24px; color: #0ff; }
   #subs { position: absolute; bottom: 20px; left: 0; right: 0; text-align: center; font-size: 22px; background: rgba(0,0,0,0.6); padding: 8px; }
   #question { position: absolute; top: 40%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,0.85); padding: 20px 30px; font-size: 28px; max-width: 80%; text-align: center; display: none; border-radius: 8px; }
   #controls { position: absolute; top: 20px; right: 20px; }
@@ -22,6 +23,7 @@
   <video id="vid" autoplay playsinline muted></video>
   <div id="fill"></div>
   <div id="timer">Silence: 0.0s</div>
+  <div id="total">Total: 00:00:00</div>
   <div id="status">SPEAKING</div>
   <div id="subs"></div>
   <div id="question"></div>
@@ -47,13 +49,22 @@ let lastTranscript = "";
 let fullTranscript = [];
 let lastQuestion = 0;
 const QUESTION_EVERY = 240;
+const sessionStart = Date.now() / 1000;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
 const timerEl = document.getElementById("timer");
+const totalEl = document.getElementById("total");
 const statusEl = document.getElementById("status");
 const subsEl = document.getElementById("subs");
 const questionEl = document.getElementById("question");
+
+function formatTime(secs) {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = Math.floor(secs % 60);
+  return `${h.toString().padStart(2,"0")}:${m.toString().padStart(2,"0")}:${s.toString().padStart(2,"0")}`;
+}
 
 function censor(text) {
   return text.split(/\s+/).map(w => {
@@ -87,10 +98,18 @@ function playAlarm() {
 }
 
 async function startCam() {
-  const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+    audio: true
+  });
   vid.srcObject = stream;
 
-  mediaRecorder = new MediaRecorder(stream);
+  const options = {
+    mimeType: "video/webm;codecs=vp8,opus",
+    videoBitsPerSecond: 400000,
+    audioBitsPerSecond: 32000
+  };
+  mediaRecorder = new MediaRecorder(stream, options);
   mediaRecorder.ondataavailable = e => chunks.push(e.data);
   mediaRecorder.onstop = () => {
     const blob = new Blob(chunks, { type: "video/webm" });
@@ -163,6 +182,7 @@ function loop() {
 
   timerEl.textContent = `Silence: ${elapsed.toFixed(1)}s`;
   timerEl.style.color = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
+  totalEl.textContent = `Total: ${formatTime(now - sessionStart)}`;
   statusEl.textContent = isSpeaking ? "SPEAKING" : "SILENT";
 
   if (elapsed >= SILENCE_LIMIT && !alarmPlayed) {
