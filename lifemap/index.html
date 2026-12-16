@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lifemap</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Patrick+Hand&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#f7f4ec;--card:#fff;--ink:#161616;--mute:#6d6a63;--line:#d9d4c7;--acc:#ff3d7f;--irl:#2f9e74;--onl:#6b4cff}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif}
+h1,h2,h3,.hand{font-family:"Patrick Hand",system-ui,sans-serif;font-weight:400}
+h2{font-size:28px;margin:0 0 8px}h3{font-size:21px;margin:14px 0 6px}
+button,input,select,textarea{font:inherit;color:inherit}
+button{min-height:40px;padding:0 14px;border:2px solid var(--ink);background:var(--card);border-radius:12px;cursor:pointer}
+button.pri{background:var(--ink);color:#fff}button.acc{background:var(--acc);border-color:var(--acc);color:#fff}
+button.sm{min-height:30px;padding:0 9px;font-size:13px;border-width:1.5px}
+button:disabled{opacity:.4;cursor:default}
+input,select,textarea{border:1.5px solid var(--line);background:#fff;border-radius:10px;padding:8px 10px;font-size:16px;width:100%}
+textarea{min-height:110px;resize:vertical}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+a{color:inherit}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+.card{background:var(--card);border:1.5px solid var(--line);border-radius:16px;padding:14px}
+.mute{color:var(--mute)}.small{font-size:13px}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;padding:2px 9px;border-radius:99px;background:#efeadf}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{position:sticky;top:0;z-index:5;background:var(--paper);border-bottom:2px solid var(--ink)}
+.bar{max-width:1240px;margin:0 auto;padding:8px 16px;display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center}
+.bar h1{font-size:34px;margin:0;line-height:1}
+.bar h1 a{text-decoration:none}
+nav{display:flex;flex-wrap:wrap;gap:4px}
+nav button{border:0;background:none;min-height:36px;border-radius:9px;font-weight:600;font-size:14px}
+nav button[aria-current=true]{background:var(--ink);color:#fff}
+#status{margin-left:auto;font-size:13px}
+main{max-width:1240px;margin:0 auto;padding:16px}
+</style>
+<header><div class="bar">
+  <h1><a href="../">←</a> lifemap</h1>
+  <nav id="nav"></nav>
+  <span id="status" class="mute"></span>
+</div></header>
+<main id="main"><p class="mute">Loading…</p></main>
+
+<style>
+/* interview + journal */
+.chat{display:flex;flex-direction:column;gap:10px;max-height:52vh;overflow:auto;padding:4px}
+.msg{max-width:80%;padding:10px 13px;border-radius:14px;white-space:pre-wrap}
+.msg.q{background:#fff;border:1.5px solid var(--line);align-self:flex-start;font-family:"Patrick Hand";font-size:19px;line-height:1.3}
+.msg.a{background:var(--ink);color:#fff;align-self:flex-end}
+.prop{display:grid;gap:6px;margin-top:8px}
+.prop label{display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border:1.5px solid var(--line);border-radius:10px;background:#fff;font-size:14px}
+.prop input[type=checkbox]{width:18px;height:18px;margin-top:2px;flex:none}
+.cols{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px}
+@media(max-width:860px){.cols{grid-template-columns:minmax(0,1fr)}}
+/* timeline */
+.tlwrap{overflow-x:auto;border:1.5px solid var(--line);border-radius:16px;background:#fff}
+.tlwrap svg text{font-family:Inter,system-ui;font-size:11px}
+/* things */
+.list{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
+.item{text-align:left;border:1.5px solid var(--line);border-radius:12px;background:#fff;padding:9px 11px;min-height:0;display:grid;gap:2px}
+.item b{font-weight:600}
+.drawer{position:fixed;inset:0 0 0 auto;width:min(520px,100vw);background:var(--paper);border-left:2px solid var(--ink);z-index:20;overflow:auto;padding:16px;box-shadow:-10px 0 30px #0002}
+.scrim{position:fixed;inset:0;background:#0003;z-index:19}
+.ln{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 0;border-bottom:1px dashed var(--line);font-size:14px}
+.chain{display:grid;gap:6px}
+.step{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arrow{color:var(--mute);font-size:13px}
+</style>
+
+<script>
+{
+// ---------- constants ----------
+const TYPES={person:'#ff3d7f',place:'#2f9e74',community:'#6b4cff',game:'#ff9a1f',music:'#00a3c4',youtuber:'#e5262f',hobby:'#b5651d',platform:'#555555',phase:'#c9b98f',other:'#999999'};
+const LINKT=['led to','introduced me to','met in','part of','moved to','other'];
+const HOW=['unknown','friend','family','school','community','algorithm','search','accident','other'];
+const IMPACT=['passing','stuck','changed me'];
+const SURE=['sure','rough','guess'];
+const REPO='doolz99/doolz99.github.io',PATH='lifemap/data.json';
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const yr=s=>{const m=String(s||'').match(/(19|20)\d\d/);return m?+m[0]:null};
+const NOW=new Date().getFullYear();
+
+// ---------- storage ----------
+const ls={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let D=null,cfg=ls.get('lifemap_cfg',{key:'',model:'claude-sonnet-5-5',gh:'',owner:false}),dirty=ls.get('lifemap_dirty',false);
+const owner=()=>cfg.owner||!!cfg.key||!!cfg.gh;
+function save(){D.v=1;ls.set('lifemap_data',D);dirty=true;ls.set('lifemap_dirty',true);status()}
+function status(){$('#status').textContent=owner()?(dirty?'● unpublished changes':'✓ published'):''}
+function norm(d){d.things=d.things||[];d.links=d.links||[];d.entries=d.entries||[];d.insights=d.insights||[];d.engagement=d.engagement||{};d.chat=d.chat||[];
+  d.things.forEach(t=>{t.aliases=t.aliases||[];t.notes=t.notes||[];t.feelThen=t.feelThen||[];t.feelNow=t.feelNow||[]});return d}
+
+// ---------- helpers on data ----------
+const T=id=>D.things.find(t=>t.id===id);
+const vis=()=>owner()?D.things:D.things.filter(t=>!t.hidden);
+const visL=()=>D.links.filter(l=>(owner()||!l.hidden)&&T(l.from)&&T(l.to)&&(owner()||(!T(l.from).hidden&&!T(l.to).hidden)));
+function byName(n){n=String(n||'').trim().toLowerCase();if(!n)return null;return D.things.find(t=>t.name.toLowerCase()===n||t.aliases.some(a=>a.toLowerCase()===n))}
+function addThing(o){const t={id:uid('t'),type:'other',name:'',aliases:[],lane:'online',start:'',end:'',now:false,sure:'rough',feelThen:[],feelNow:[],notes:[],hidden:false,...o};D.things.push(t);return t}
+function tag(t){return `<span class="chip"><span class="dot" style="background:${TYPES[t.type]||'#999'}"></span>${esc(t.type)}</span>`}
+function link(t){return `<a href="#" data-open="${t.id}">${esc(t.name)}</a>`}
+function gaps(){
+  const inc=new Set(D.links.map(l=>l.to)),out=[];
+  D.things.filter(t=>t.type!=='phase').forEach(t=>{
+    if(!inc.has(t.id))out.push({id:t.id,kind:'origin',q:`How did ${t.name} come into your life?`});
+    if(!yr(t.start))out.push({id:t.id,kind:'when',q:`Roughly when did ${t.name} come into your life?`});
+  });
+  const ys=D.things.map(t=>yr(t.start)).filter(Boolean);
+  if(ys.length){const lo=Math.min(...ys);for(let y=lo;y<=NOW;y++){if(!D.things.some(t=>{const a=yr(t.start),b=t.now?NOW:(yr(t.end)||a);return a&&a<=y&&y<=b}))out.push({kind:'year',q:`Nothing is on the map for ${y}. What was going on then?`})}}
+  const rank=x=>x.kind==='year'?0:(x.id&&T(x.id)?.type!=='person'?1:2);
+  return out.sort((a,b)=>rank(a)-rank(b));
+}
+function summary(){
+  const L=D.things.map(t=>`${t.name} [${t.type}, ${t.lane}${t.start?', '+t.start:''}${t.end?'–'+t.end:''}${t.now?'–now':''}]${t.aliases.length?' aka '+t.aliases.join('/'):''}`).join('\n');
+  const K=D.links.map(l=>`${T(l.from)?.name} —${l.type}→ ${T(l.to)?.name}${l.date?' ('+l.date+')':''}${l.how&&l.how!=='unknown'?' via '+l.how:''}`).join('\n');
+  return `THINGS:\n${L||'(none)'}\n\nLINKS:\n${K||'(none)'}`;
+}
+
+// ---------- Claude ----------
+async function claude(system,user,max=3000){
+  if(!cfg.key)throw new Error('Add your Anthropic API key in Settings first.');
+  const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':cfg.key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+    body:JSON.stringify({model:cfg.model||'claude-sonnet-5-5',max_tokens:max,system,messages:[{role:'user',content:user}]})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error?.message||('API error '+r.status));
+  return j.content.map(c=>c.text||'').join('');
+}
+function parseJSON(s){const a=s.indexOf('{'),b=s.lastIndexOf('}');if(a<0)throw new Error('No data in reply');return JSON.parse(s.slice(a,b+1))}
+const SCHEMA=`Return ONLY JSON:
+{"things":[{"name":"","type":"person|place|community|game|music|youtuber|hobby|platform|phase|other","lane":"irl|online|both","start":"","end":"","now":false,"sure":"sure|rough|guess","note":"","feelThen":[],"feelNow":[]}],
+ "links":[{"from":"","to":"","type":"led to|introduced me to|met in|part of|moved to|other","date":"","how":"unknown|friend|family|school|community|algorithm|search|accident|other","impact":"passing|stuck|changed me","feel":"","note":""}],
+ QUESTIONS}
+Rules: only include what the person said or clearly implied; never invent. Every name used in links must appear in things (reuse the EXACT name of existing things when they mean the same one). Never create a thing for the person themself ("me"). Dates are fuzzy strings like "2019", "2019-06", "around 2015". "phase" = a chapter of life with start/end. Feelings are short words (comfort, belonging, excitement, boredom, tension, nostalgia, obsession…). Notes are neutral, short, in their words. For things already on the map, only include them if adding something new (note, dates, feelings).`;
+const SYS_EXTRACT=`You help a person build "lifemap": a map of their whole life's people, places, communities, games, music, YouTubers, hobbies and platforms, both IRL and online, and how each led to the next.\nExtract structured data from their journal entry.\n`+SCHEMA.replace('QUESTIONS','"questions":["up to 2 short neutral follow-up questions about unclear or important parts"]');
+const SYS_INTERVIEW=`You are interviewing a person to build "lifemap": an accurate map of their whole life's social and cultural exposure — people, places, communities, games, music, YouTubers, hobbies, platforms — IRL and online, and how each led to the next, with rough dates and feelings.\nApproach: start from early life and move forward through chapters; for each new thing ask how they found it and what it led to; also trace current interests backwards until they connect. Prefer filling the listed gaps. Ask ONE short, plain, specific question at a time. Neutral and curious, not therapist-like. Never ask about things already well covered.\nExtract data from their latest answer too.\n`+SCHEMA.replace('QUESTIONS','"next":"your next single question"');
+const SYS_SYNTH=`You analyse a person's lifemap (their life's people, places, communities, media, hobbies and how they led to each other, with dates and feelings). Find real recurring patterns, themes, feeling trends over time, taste lineages, hubs and turning points. Be specific, neutral and grounded: every insight must cite the names it rests on; say when evidence is thin. No flattery, no diagnosis. Return ONLY JSON: {"insights":[{"title":"","text":"","evidence":["names"]}]} with 4–8 insights.`;
+
+// ---------- proposals (review card) ----------
+let pending=null; // {things,links,src}
+function proposalHTML(p){
+  const th=p.things.map((t,i)=>{const ex=byName(t.name);return `<label><input type="checkbox" data-pt="${i}" checked><span>${ex?'<b>update</b> ':'<b>new</b> '}${tag({type:t.type||'other'})} <b>${esc(t.name)}</b> <span class="mute small">${esc([t.lane,t.start&&(t.start+(t.end?'–'+t.end:t.now?'–now':'')),t.sure].filter(Boolean).join(' · '))}</span>${t.note?`<br><span class="small">“${esc(t.note)}”</span>`:''}${(t.feelThen||[]).length?`<br><span class="small mute">felt: ${esc(t.feelThen.join(', '))}</span>`:''}${(t.feelNow||[]).length?`<span class="small mute"> · now: ${esc(t.feelNow.join(', '))}</span>`:''}</span></label>`}).join('');
+  const ln=p.links.map((l,i)=>`<label><input type="checkbox" data-pl="${i}" checked><span><b>${esc(l.from)}</b> <span class="arrow">—${esc(l.type)}→</span> <b>${esc(l.to)}</b> <span class="mute small">${esc([l.date,l.how!=='unknown'&&l.how,l.impact,l.feel].filter(Boolean).join(' · '))}</span></span></label>`).join('');
+  if(!th&&!ln)return '<p class="mute small">Nothing new to add from that.</p>';
+  return `<div class="prop">${th}${ln}</div><div class="row" style="margin-top:8px"><button class="pri" id="apply">Add to map</button><button id="discard">Discard</button></div>`;
+}
+function applyPending(){
+  const p=pending;if(!p)return;
+  const okT=[...document.querySelectorAll('[data-pt]')].filter(c=>c.checked).map(c=>p.things[+c.dataset.pt]);
+  const okL=[...document.querySelectorAll('[data-pl]')].filter(c=>c.checked).map(c=>p.links[+c.dataset.pl]);
+  const touched=[];
+  okT.forEach(n=>{let t=byName(n.name);
+    if(!t)t=addThing({name:n.name.trim(),type:TYPES[n.type]?n.type:'other',lane:n.lane||'online',start:n.start||'',end:n.end||'',now:!!n.now,sure:SURE.includes(n.sure)?n.sure:'rough'});
+    else{['start','end'].forEach(k=>{if(n[k]&&!t[k])t[k]=n[k]});if(n.now)t.now=true;if(t.type==='other'&&TYPES[n.type])t.type=n.type}
+    (n.feelThen||[]).forEach(f=>t.feelThen.includes(f)||t.feelThen.push(f));
+    (n.feelNow||[]).forEach(f=>t.feelNow.includes(f)||t.feelNow.push(f));
+    if(n.note)t.notes.push({id:uid('n'),text:n.note,date:today(),src:p.src||''});
+    touched.push(t.id)});
+  okL.forEach(l=>{let a=byName(l.from),b=byName(l.to);
+    if(!a)a=addThing({name:l.from});if(!b)b=addThing({name:l.to});
+    if(D.links.some(x=>x.from===a.id&&x.to===b.id&&x.type===l.type))return;
+    D.links.push({id:uid('l'),from:a.id,to:b.id,type:LINKT.includes(l.type)?l.type:'other',date:l.date||'',how:HOW.includes(l.how)?l.how:'unknown',impact:IMPACT.includes(l.impact)?l.impact:'stuck',feel:l.feel||'',note:l.note||'',sure:'rough',hidden:false})});
+  if(p.src){const e=D.entries.find(e=>e.id===p.src);if(e)e.extracted=(e.extracted||[]).concat(touched)}
+  pending=null;save();
+}
+
+// ---------- views ----------
+const VIEWS=[['interview','Interview',1],['write','Write',1],['timeline','Timeline'],['web','Web'],['trace','Trace'],['things','Things'],['insights','Insights'],['settings','Settings']];
+let view=location.hash.slice(1)||'';
+function nav(){
+  const vs=VIEWS.filter(v=>!v[2]||owner());
+  if(!vs.find(v=>v[0]===view))view=owner()?'interview':'timeline';
+  $('#nav').innerHTML=vs.map(v=>`<button data-v="${v[0]}" aria-current="${v[0]===view}">${v[1]}</button>`).join('');
+}
+function render(){nav();status();const f=R[view];$('#main').innerHTML='';f();}
+const R={};
+
+// Interview
+R.interview=()=>{
+  const g=gaps();
+  $('#main').innerHTML=`<div class="cols"><section class="card"><h2>Interview</h2>
+    <div class="chat" id="chat">${D.chat.map(m=>`<div class="msg ${m.r}">${esc(m.t)}</div>`).join('')||'<div class="msg q">Press Start and I\'ll ask you questions to build your map, starting from early life.</div>'}</div>
+    <div id="prop"></div>
+    <div style="margin-top:10px"><textarea id="ans" placeholder="Answer however you like — loose sentences are fine."></textarea></div>
+    <div class="row" style="margin-top:8px"><button class="pri" id="send">${D.chat.length?'Send':'Start'}</button><button id="skip">Skip question</button><button id="clearchat" class="sm">Clear chat</button><span id="busy" class="mute small"></span></div>
+    ${cfg.key?'':'<p class="small" style="color:var(--acc)">Add your Anthropic API key in Settings to use the interview.</p>'}
+  </section>
+  <section class="card"><h2>Gaps</h2><p class="mute small">What the interview prioritises. ${g.length} open.</p><div class="chain">${g.slice(0,14).map(x=>`<div class="small">• ${esc(x.q)}</div>`).join('')}</div></section></div>`;
+  const c=$('#chat');c.scrollTop=c.scrollHeight;
+  if(pending&&pending.from==='interview')$('#prop').innerHTML=proposalHTML(pending);
+};
+async function interviewTurn(answer){
+  if(answer)D.chat.push({r:'a',t:answer});
+  const last=D.chat.slice(-12).map(m=>(m.r==='q'?'Q: ':'A: ')+m.t).join('\n');
+  const g=gaps().slice(0,20).map(x=>'- '+x.q).join('\n');
+  $('#busy').textContent='thinking…';$('#send').disabled=true;
+  try{
+    const out=parseJSON(await claude(SYS_INTERVIEW,`CURRENT MAP:\n${summary()}\n\nGAPS:\n${g||'(none)'}\n\nCONVERSATION SO FAR:\n${last||'(starting now)'}\n\n${answer?'Extract from the latest answer, then ask the next question.':'Ask the first question (start from early life).'}`));
+    pending={things:out.things||[],links:out.links||[],src:'',from:'interview'};
+    if(!pending.things.length&&!pending.links.length)pending=null;
+    D.chat.push({r:'q',t:out.next||'What else comes to mind?'});save();
+  }catch(e){alert(e.message);if(answer)D.chat.pop()}
+  render();
+}
+
+// Write (journal)
+R.write=()=>{
+  $('#main').innerHTML=`<div class="cols"><section class="card"><h2>Write an entry</h2>
+    <p class="mute small">Write freely. Claude pulls out the people, places, games, music, YouTubers, dates, links and feelings for you to confirm.</p>
+    <textarea id="entry" style="min-height:220px" placeholder="Been thinking about the old server days…"></textarea>
+    <div class="row" style="margin-top:8px"><button class="pri" id="extract">Save & extract</button><button id="saveonly">Save without extracting</button><span id="busy" class="mute small"></span></div>
+    <div id="prop"></div><div id="fq"></div></section>
+    <section class="card"><h2>Entries</h2>${D.entries.slice().reverse().map(e=>`<div class="ln"><span class="mute small">${esc(e.date)}</span> <span>${esc(e.text.slice(0,180))}${e.text.length>180?'…':''}</span></div>`).join('')||'<p class="mute small">None yet.</p>'}</section></div>`;
+  if(pending&&pending.from==='write'){$('#prop').innerHTML=proposalHTML(pending);if(pending.questions?.length)$('#fq').innerHTML=`<h3>Follow-ups</h3>${pending.questions.map(q=>`<p class="hand" style="font-size:19px;margin:4px 0">${esc(q)}</p>`).join('')}<p class="small mute">Answer them in a new entry or in the Interview.</p>`}
+};
+async function doExtract(text){
+  const e={id:uid('e'),date:today(),text,extracted:[]};D.entries.push(e);save();
+  $('#busy').textContent='reading…';$('#extract').disabled=true;
+  try{const out=parseJSON(await claude(SYS_EXTRACT,`CURRENT MAP:\n${summary()}\n\nENTRY (${e.date}):\n${text}`));
+    pending={things:out.things||[],links:out.links||[],questions:out.questions||[],src:e.id,from:'write'};}
+  catch(err){alert(err.message)}
+  render();
+}
+
+// Timeline
+R.timeline=()=>{
+  const ts=vis().filter(t=>yr(t.start));
+  const und=vis().filter(t=>!yr(t.start)&&t.type!=='phase').length;
+  $('#main').innerHTML=`<h2>Timeline</h2><p class="mute small">IRL above, online below. Bars show when something was in your life; arrows show what led to what. ${und?`${und} things have no date yet and aren't shown.`:''}</p>
+   <div class="row" style="margin:6px 0 10px"><label class="small">Zoom <input type="range" id="zoom" min="30" max="160" value="${ls.get('lifemap_zoom',70)}" style="width:160px"></label></div>
+   <div class="tlwrap" id="tl"></div>
+   ${owner()?`<h3>Engagement</h3><p class="mute small">How socially connected you felt each year, 0–5. Drawn as the lines at the top.</p><div class="scroll" style="overflow-x:auto"><table id="eng" class="small"></table></div>`:''}`;
+  drawTL();if(owner())engTable();
+};
+function drawTL(){
+  const ts=vis().filter(t=>yr(t.start));const el=$('#tl');
+  if(!ts.length){el.innerHTML='<p class="mute" style="padding:20px">Nothing dated yet. Use the Interview or Write to add things with rough years.</p>';return}
+  const W=+($('#zoom')?.value||70);ls.set('lifemap_zoom',W);
+  const y0=Math.min(...ts.map(t=>yr(t.start)))-1,y1=NOW+1,X=y=>40+(y-y0)*W,width=X(y1)+40;
+  const end=t=>t.now?NOW+.9:(yr(t.end)?yr(t.end)+.9:yr(t.start)+.9);
+  const pack=arr=>{const rows=[];arr.sort((a,b)=>yr(a.start)-yr(b.start)).forEach(t=>{const s=yr(t.start);let r=rows.findIndex(e=>e<s-.05);if(r<0){r=rows.length;rows.push(0)}rows[r]=end(t);t._r=r});return rows.length};
+  const phases=ts.filter(t=>t.type==='phase'),irl=ts.filter(t=>t.type!=='phase'&&t.lane!=='online'),onl=ts.filter(t=>t.type!=='phase'&&t.lane==='online');
+  const RH=24,top=70,nI=pack(irl),hI=Math.max(1,nI)*RH+20;const oTop=top+hI+26;const nO=pack(onl),hO=Math.max(1,nO)*RH+20,H=oTop+hO+20;
+  const pos={};irl.forEach(t=>pos[t.id]=top+10+t._r*RH);onl.forEach(t=>pos[t.id]=oTop+10+t._r*RH);
+  let s=`<svg width="${width}" height="${H}" viewBox="0 0 ${width} ${H}">`;
+  phases.forEach((p,i)=>{s+=`<rect x="${X(yr(p.start))}" y="0" width="${X(end(p))-X(yr(p.start))}" height="${H}" fill="${i%2?'#f3ead3':'#efe4c8'}" opacity=".6"/><text x="${X(yr(p.start))+4}" y="14" fill="#7a6a40">${esc(p.name)}</text>`});
+  for(let y=y0;y<=y1;y++)s+=`<line x1="${X(y)}" x2="${X(y)}" y1="20" y2="${H}" stroke="#eee"/><text x="${X(y)+3}" y="32" fill="#999">${y}</text>`;
+  // engagement lines
+  const eg=D.engagement,ey=v=>60-v*5;
+  ['irl','online'].forEach(k=>{const pts=Object.keys(eg).filter(y=>eg[y]&&eg[y][k]!=null).sort().map(y=>`${X(+y)+W/2},${ey(eg[y][k])}`);if(pts.length>1)s+=`<polyline points="${pts.join(' ')}" fill="none" stroke="${k==='irl'?'var(--irl)':'var(--onl)'}" stroke-width="2.5"/>`});
+  s+=`<text x="6" y="${top+4}" fill="var(--irl)" font-weight="600">IRL</text><line x1="0" x2="${width}" y1="${oTop-12}" y2="${oTop-12}" stroke="#ccc" stroke-dasharray="4 4"/><text x="6" y="${oTop+2}" fill="var(--onl)" font-weight="600">ONLINE</text>`;
+  visL().forEach(l=>{const a=T(l.from),b=T(l.to);if(pos[a.id]==null||pos[b.id]==null)return;const xd=X(yr(l.date)||yr(b.start)||yr(a.start))+4,ya=pos[a.id]+8,yb=pos[b.id]+8,xb=X(yr(b.start))+4;
+    s+=`<path d="M${xd},${ya} C${xd+30},${ya} ${xb-30},${yb} ${xb},${yb}" fill="none" stroke="${l.impact==='changed me'?'var(--acc)':'#555'}" stroke-width="${l.impact==='changed me'?2.2:1.2}" opacity=".7" marker-end="url(#ah)"/>`});
+  [...irl,...onl].forEach(t=>{const x=X(yr(t.start)),w=Math.max(10,X(end(t))-x),y=pos[t.id];
+    s+=`<g data-open="${t.id}" style="cursor:pointer"><rect x="${x}" y="${y}" width="${w}" height="17" rx="6" fill="${TYPES[t.type]}" opacity="${t.sure==='guess'?.45:.9}" ${t.sure==='guess'?'stroke-dasharray="3 2" stroke="#000"':''}/><text x="${x+5}" y="${y+12.5}" fill="#fff" font-weight="600">${esc(t.name.slice(0,Math.max(4,Math.floor(w/6.5))))}</text></g>`});
+  s+=`<defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L8,4L0,8z" fill="#555"/></marker></defs></svg>`;
+  el.innerHTML=s;
+}
+function engTable(){
+  const ys=D.things.map(t=>yr(t.start)).filter(Boolean);const lo=ys.length?Math.min(...ys):NOW-10;
+  const yrs=[];for(let y=lo;y<=NOW;y++)yrs.push(y);
+  const sel=(y,k)=>`<select data-eg="${y}" data-k="${k}" style="width:56px;padding:4px">${['',0,1,2,3,4,5].map(v=>`<option ${String(D.engagement[y]?.[k]??'')===String(v)?'selected':''}>${v}</option>`).join('')}</select>`;
+  $('#eng').innerHTML=`<tr><td></td>${yrs.map(y=>`<td>${y}</td>`).join('')}</tr><tr><td style="color:var(--irl)">IRL</td>${yrs.map(y=>`<td>${sel(y,'irl')}</td>`).join('')}</tr><tr><td style="color:var(--onl)">Online</td>${yrs.map(y=>`<td>${sel(y,'online')}</td>`).join('')}</tr>`;
+}
+
+// Web
+R.web=()=>{
+  $('#main').innerHTML=`<h2>Web</h2><p class="mute small">Everything and how it connects. Bigger dots led to more. Click to open.</p><div class="tlwrap"><svg id="web" width="100%" height="640"></svg></div>`;
+  const svg=$('#web'),Wd=svg.clientWidth||900,Hd=640;
+  const ls_=visL(),ids=new Set();ls_.forEach(l=>{ids.add(l.from);ids.add(l.to)});
+  const ns=vis().filter(t=>ids.has(t.id)).map((t,i)=>({t,x:Wd/2+Math.cos(i)*200*Math.random(),y:Hd/2+Math.sin(i)*200*Math.random(),vx:0,vy:0,d:0}));
+  if(!ns.length){svg.outerHTML='<p class="mute" style="padding:20px">No links yet.</p>';return}
+  const M={};ns.forEach(n=>M[n.t.id]=n);ls_.forEach(l=>{M[l.from].d++;M[l.to].d++});
+  for(let it=0;it<320;it++){
+    for(const a of ns)for(const b of ns){if(a===b)continue;let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy+.01;const f=1800/d2;a.vx+=dx*f/Math.sqrt(d2);a.vy+=dy*f/Math.sqrt(d2)}
+    for(const l of ls_){const a=M[l.from],b=M[l.to];const dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy)||1,f=(d-90)*.02;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f}
+    for(const n of ns){n.vx+=(Wd/2-n.x)*.004;n.vy+=(Hd/2-n.y)*.004;n.x+=n.vx*.5;n.y+=n.vy*.5;n.vx*=.6;n.vy*=.6;n.x=Math.max(20,Math.min(Wd-20,n.x));n.y=Math.max(20,Math.min(Hd-20,n.y))}
+  }
+  let s=`<defs><marker id="ah2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L8,4L0,8z" fill="#888"/></marker></defs>`;
+  ls_.forEach(l=>{const a=M[l.from],b=M[l.to];s+=`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${l.impact==='changed me'?'var(--acc)':'#aaa'}" stroke-width="1.4" marker-end="url(#ah2)"/>`});
+  ns.forEach(n=>{const r=5+Math.sqrt(n.d)*3;s+=`<g data-open="${n.t.id}" style="cursor:pointer"><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${TYPES[n.t.type]}" stroke="#fff" stroke-width="2"/><text x="${n.x+r+3}" y="${n.y+4}" font-size="12">${esc(n.t.name)}</text></g>`});
+  svg.innerHTML=s;
+};
+
+// Trace
+let traceId=null,traceDir='back';
+R.trace=()=>{
+  const opts=vis().slice().sort((a,b)=>a.name.localeCompare(b.name)).map(t=>`<option value="${t.id}" ${t.id===traceId?'selected':''}>${esc(t.name)}</option>`).join('');
+  $('#main').innerHTML=`<h2>Trace</h2><p class="mute small">Pick something and see the chain that led to it, or everything that came from it.</p>
+   <div class="row"><select id="tsel" style="max-width:320px"><option value="">Choose…</option>${opts}</select>
+   <button data-dir="back" class="${traceDir==='back'?'pri':''}">How did I get here?</button><button data-dir="fwd" class="${traceDir==='fwd'?'pri':''}">What came from it?</button></div>
+   <div class="card" style="margin-top:12px" id="tout"><p class="mute">Choose something above.</p></div>`;
+  if(traceId)drawTrace();
+};
+function drawTrace(){
+  const L=visL(),seen=new Set();
+  const walk=(id,depth)=>{if(seen.has(id)||depth>12)return '';seen.add(id);
+    const next=L.filter(l=>traceDir==='back'?l.to===id:l.from===id);
+    return next.map(l=>{const o=T(traceDir==='back'?l.from:l.to);return `<div style="margin-left:${depth?18:0}px;border-left:2px solid var(--line);padding-left:10px"><div class="step">${tag(o)} ${link(o)} <span class="arrow">${traceDir==='back'?'—'+esc(l.type)+'→ '+esc(T(id).name):'← '+esc(l.type)}${l.date?' · '+esc(l.date):''}${l.how&&l.how!=='unknown'?' · via '+esc(l.how):''}${l.impact?' · '+esc(l.impact):''}</span></div>${walk(o.id,depth+1)}</div>`}).join('');
+  };
+  const t=T(traceId),body=walk(traceId,0);
+  $('#tout').innerHTML=`<div class="step">${tag(t)} <b class="hand" style="font-size:22px">${esc(t.name)}</b></div>${body||`<p class="mute small">${traceDir==='back'?'Nothing leads here yet. The interview will ask about it.':'Nothing comes from this yet.'}</p>`}`;
+}
+
+// Things
+let filt={q:'',type:''};
+R.things=()=>{
+  $('#main').innerHTML=`<h2>Things</h2><div class="row" style="margin-bottom:10px"><input id="q" placeholder="Search" value="${esc(filt.q)}" style="max-width:260px"><select id="ft" style="max-width:180px"><option value="">All types</option>${Object.keys(TYPES).map(k=>`<option ${filt.type===k?'selected':''}>${k}</option>`).join('')}</select>${owner()?'<button id="newthing">+ New thing</button>':''}</div><div class="list" id="tlist"></div>`;
+  listThings();
+};
+function listThings(){
+  const q=filt.q.toLowerCase(),inc={};D.links.forEach(l=>{inc[l.to]=(inc[l.to]||0)+1;inc[l.from]=(inc[l.from]||0)+1});
+  const xs=vis().filter(t=>(!filt.type||t.type===filt.type)&&(!q||t.name.toLowerCase().includes(q)||t.aliases.some(a=>a.toLowerCase().includes(q)))).sort((a,b)=>a.name.localeCompare(b.name));
+  $('#tlist').innerHTML=xs.map(t=>`<button class="item" data-open="${t.id}"><b>${esc(t.name)}${t.hidden?' <span class="mute small">(hidden)</span>':''}</b><span class="row">${tag(t)}<span class="mute small">${esc(t.start||'no date')} · ${inc[t.id]||0} links</span></span></button>`).join('')||'<p class="mute">Nothing matches.</p>';
+}
+
+// Thing drawer
+function openThing(id){
+  const t=T(id);if(!t)return;const O=owner();
+  const ins=visL().filter(l=>l.to===id),outs=visL().filter(l=>l.from===id);
+  const lrow=(l,dir)=>{const o=T(dir==='in'?l.from:l.to);return `<div class="ln">${dir==='in'?link(o)+` <span class="arrow">—${esc(l.type)}→ this</span>`:`<span class="arrow">this —${esc(l.type)}→</span> `+link(o)} <span class="mute small">${esc([l.date,l.how!=='unknown'&&l.how,l.impact,l.feel].filter(Boolean).join(' · '))}</span>${O?` <button class="sm" data-dell="${l.id}">✕</button>`:''}</div>`};
+  const f=(k,lab,inp)=>`<label class="small">${lab}${inp}</label>`;
+  const sel=(k,arr)=>`<select data-f="${k}">${arr.map(v=>`<option ${t[k]===v?'selected':''}>${v}</option>`).join('')}</select>`;
+  const html=`<div class="scrim" data-close></div><aside class="drawer" role="dialog" aria-label="${esc(t.name)}">
+   <div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(t.name)}</h2><button data-close>Close</button></div>
+   <div class="row" style="margin:6px 0 12px">${tag(t)}<span class="chip">${esc(t.lane)}</span><span class="chip">${esc(t.start||'?')}${t.end?'–'+esc(t.end):t.now?'–now':''}</span><span class="chip">${esc(t.sure)}</span></div>
+   ${(t.feelThen.length||t.feelNow.length)?`<p class="small">${t.feelThen.length?'<b>Felt then:</b> '+esc(t.feelThen.join(', ')):''} ${t.feelNow.length?'<b>Now:</b> '+esc(t.feelNow.join(', ')):''}</p>`:''}
+   <h3>Came from</h3>${ins.map(l=>lrow(l,'in')).join('')||'<p class="mute small">Nothing yet.</p>'}
+   <h3>Led to</h3>${outs.map(l=>lrow(l,'out')).join('')||'<p class="mute small">Nothing yet.</p>'}
+   <h3>Notes</h3>${t.notes.map(n=>`<div class="ln"><span class="mute small">${esc(n.date)}</span> ${esc(n.text)}${O?` <button class="sm" data-deln="${n.id}">✕</button>`:''}</div>`).join('')||'<p class="mute small">No notes.</p>'}
+   ${O?`<div class="row" style="margin-top:6px"><input id="newnote" placeholder="Add a note"><button id="addnote">Add</button></div>
+   <h3>Add a link</h3><div class="grid2"><select id="ldir"><option value="in">something → this</option><option value="out">this → something</option></select><select id="ltype">${LINKT.map(v=>`<option>${v}</option>`).join('')}</select><input id="lother" list="names" placeholder="Other thing (new or existing)"><input id="ldate" placeholder="When (e.g. 2019)"><select id="lhow">${HOW.map(v=>`<option>${v}</option>`).join('')}</select><select id="limp">${IMPACT.map(v=>`<option ${v==='stuck'?'selected':''}>${v}</option>`).join('')}</select></div><div class="row" style="margin-top:6px"><button id="addlink">Add link</button></div>
+   <datalist id="names">${D.things.map(x=>`<option value="${esc(x.name)}">`).join('')}</datalist>
+   <h3>Edit</h3><div class="grid2">${f('name','Name',`<input data-f="name" value="${esc(t.name)}">`)}${f('aliases','Aliases (comma)',`<input data-f="aliases" value="${esc(t.aliases.join(', '))}">`)}${f('type','Type',sel('type',Object.keys(TYPES)))}${f('lane','Lane',sel('lane',['irl','online','both']))}${f('start','From',`<input data-f="start" value="${esc(t.start)}">`)}${f('end','Until',`<input data-f="end" value="${esc(t.end)}">`)}${f('sure','How sure',sel('sure',SURE))}${f('feelThen','Felt then (comma)',`<input data-f="feelThen" value="${esc(t.feelThen.join(', '))}">`)}${f('feelNow','Feel now (comma)',`<input data-f="feelNow" value="${esc(t.feelNow.join(', '))}">`)}</div>
+   <div class="row" style="margin-top:8px"><label class="row small"><input type="checkbox" data-f="now" ${t.now?'checked':''} style="width:auto"> still in my life</label><label class="row small"><input type="checkbox" data-f="hidden" ${t.hidden?'checked':''} style="width:auto"> hide from public</label></div>
+   <div class="row" style="margin-top:12px"><button class="pri" id="savething">Save</button><button id="delthing">Delete</button></div>`:''}
+  </aside>`;
+  const d=document.createElement('div');d.id='dw';d.innerHTML=html;$('#dw')?.remove();document.body.appendChild(d);d.dataset.id=id;
+}
+function closeThing(){$('#dw')?.remove()}
+
+// Insights
+R.insights=()=>{
+  $('#main').innerHTML=`<h2>Insights</h2><p class="mute small">Patterns Claude finds across the whole map. These are interpretations: mark how accurate each is.</p>
+   ${owner()?`<div class="row"><button class="pri" id="synth">Synthesise</button><span id="busy" class="mute small"></span></div>
+   <div class="row" style="margin-top:10px"><input id="askq" placeholder="Ask about your map, e.g. when did I feel most connected?" style="max-width:520px"><button id="ask">Ask</button></div><div id="askout"></div>`:''}
+   <div class="chain" style="margin-top:14px">${D.insights.filter(i=>owner()||i.status!=='no').slice().reverse().map(i=>`<div class="card"><div class="row" style="justify-content:space-between"><b class="hand" style="font-size:21px">${esc(i.title)}</b><span class="mute small">${esc(i.date)}${i.status?' · '+esc(i.status):''}</span></div><p style="margin:6px 0">${esc(i.text)}</p>${(i.evidence||[]).length?`<p class="small mute">Based on: ${esc(i.evidence.join(', '))}</p>`:''}${owner()?`<div class="row">${['accurate','partly','no'].map(s=>`<button class="sm ${i.status===s?'pri':''}" data-ins="${i.id}" data-s="${s}">${s}</button>`).join('')}<button class="sm" data-delins="${i.id}">Delete</button></div>`:''}</div>`).join('')||'<p class="mute">No insights yet.</p>'}</div>`;
+};
+
+// Settings
+R.settings=()=>{
+  $('#main').innerHTML=`<div class="cols"><section class="card"><h2>Owner settings</h2>
+   <p class="small mute">These stay in this browser only and are never published.</p>
+   <label class="small">Anthropic API key (for interview, extraction, insights)<input id="key" type="password" value="${esc(cfg.key)}" placeholder="sk-ant-…"></label>
+   <label class="small">Model<input id="model" value="${esc(cfg.model)}"></label>
+   <label class="small">GitHub token (fine-grained, Contents: read & write on ${REPO})<input id="gh" type="password" value="${esc(cfg.gh)}"></label>
+   <label class="row small" style="margin-top:8px"><input type="checkbox" id="own" ${cfg.owner?'checked':''} style="width:auto"> Owner mode on this browser</label>
+   <div class="row" style="margin-top:10px"><button class="pri" id="savecfg">Save settings</button></div></section>
+   <section class="card"><h2>Publish & data</h2>
+   <p class="small">Your edits are saved in this browser. <b>Publish</b> puts the public version on the site (hidden items are left out). The site updates about a minute later.</p>
+   <div class="row"><button class="acc" id="publish" ${owner()?'':'disabled'}>Publish</button><span id="pubmsg" class="small mute"></span></div>
+   <h3>Backup</h3><p class="small mute">The full copy, hidden items included. Keep it somewhere safe.</p>
+   <div class="row"><button id="export">Copy full backup</button><button id="import">Import backup</button><button id="reload">Reset to published version</button></div>
+   <textarea id="io" placeholder="Backup text appears here / paste a backup here to import" style="margin-top:8px"></textarea>
+   <p class="small mute" style="margin-top:10px">${D.things.length} things · ${D.links.length} links · ${D.entries.length} entries · ${D.insights.length} insights</p></section></div>`;
+};
+async function publish(){
+  if(!cfg.gh){alert('Add a GitHub token in Settings first.');return}
+  const pub=JSON.parse(JSON.stringify(D));const hid=new Set(pub.things.filter(t=>t.hidden).map(t=>t.id));
+  pub.things=pub.things.filter(t=>!t.hidden);pub.links=pub.links.filter(l=>!l.hidden&&!hid.has(l.from)&&!hid.has(l.to));pub.chat=[];pub.insights=pub.insights.filter(i=>i.status!=='no');
+  const u8=new TextEncoder().encode(JSON.stringify(pub,null,0));let bin='';for(let i=0;i<u8.length;i+=8192)bin+=String.fromCharCode.apply(null,u8.subarray(i,i+8192));const b64=btoa(bin);
+  $('#pubmsg').textContent='publishing…';
+  try{
+    const h={Authorization:'Bearer '+cfg.gh,Accept:'application/vnd.github+json'};
+    const cur=await fetch(`https://api.github.com/repos/${REPO}/contents/${PATH}`,{headers:h});const sha=cur.ok?(await cur.json()).sha:undefined;
+    const r=await fetch(`https://api.github.com/repos/${REPO}/contents/${PATH}`,{method:'PUT',headers:h,body:JSON.stringify({message:'Update lifemap',content:b64,sha})});
+    if(!r.ok)throw new Error((await r.json()).message||r.status);
+    dirty=false;ls.set('lifemap_dirty',false);$('#pubmsg').textContent='Published. Live in about a minute.';status();
+  }catch(e){$('#pubmsg').textContent='Failed: '+e.message}
+}
+
+// ---------- events ----------
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('button,a,[data-open],[data-close]');if(!b)return;
+  if(b.dataset.v){view=b.dataset.v;location.hash=view;render();return}
+  if(b.dataset.open){e.preventDefault();openThing(b.dataset.open);return}
+  if(b.hasAttribute('data-close')){closeThing();return}
+  const id=b.id;
+  if(id==='send'){const a=$('#ans').value.trim();if(!a&&D.chat.length)return;$('#ans').value='';interviewTurn(a)}
+  if(id==='skip'){D.chat.push({r:'a',t:'(skip)'});interviewTurn('')}
+  if(id==='clearchat'){if(confirmBox('Clear the interview chat? Your map stays.')){D.chat=[];pending=null;save();render()}}
+  if(id==='apply'){applyPending();render()}
+  if(id==='discard'){pending=null;render()}
+  if(id==='extract'){const t=$('#entry').value.trim();if(t)doExtract(t)}
+  if(id==='saveonly'){const t=$('#entry').value.trim();if(t){D.entries.push({id:uid('e'),date:today(),text:t,extracted:[]});save();render()}}
+  if(b.dataset.dir){traceDir=b.dataset.dir;render()}
+  if(id==='newthing'){const t=addThing({name:'New thing'});save();openThing(t.id)}
+  if(id==='addnote'){const v=$('#newnote').value.trim();if(v){T($('#dw').dataset.id).notes.push({id:uid('n'),text:v,date:today()});save();openThing($('#dw').dataset.id)}}
+  if(b.dataset.deln){const t=T($('#dw').dataset.id);t.notes=t.notes.filter(n=>n.id!==b.dataset.deln);save();openThing(t.id)}
+  if(b.dataset.dell){D.links=D.links.filter(l=>l.id!==b.dataset.dell);save();openThing($('#dw').dataset.id)}
+  if(id==='addlink'){const me=$('#dw').dataset.id,nm=$('#lother').value.trim();if(!nm)return;let o=byName(nm)||addThing({name:nm});
+    const L={id:uid('l'),type:$('#ltype').value,date:$('#ldate').value,how:$('#lhow').value,impact:$('#limp').value,feel:'',note:'',sure:'rough',hidden:false};
+    if($('#ldir').value==='in'){L.from=o.id;L.to=me}else{L.from=me;L.to=o.id}D.links.push(L);save();openThing(me)}
+  if(id==='savething'){const t=T($('#dw').dataset.id);document.querySelectorAll('#dw [data-f]').forEach(i=>{const k=i.dataset.f;
+    if(i.type==='checkbox')t[k]=i.checked;else if(['aliases','feelThen','feelNow'].includes(k))t[k]=i.value.split(',').map(s=>s.trim()).filter(Boolean);else t[k]=i.value.trim()});save();closeThing();render()}
+  if(id==='delthing'){const tid=$('#dw').dataset.id;if(confirmBox('Delete this thing and its links?')){D.things=D.things.filter(t=>t.id!==tid);D.links=D.links.filter(l=>l.from!==tid&&l.to!==tid);save();closeThing();render()}}
+  if(id==='synth'){$('#busy').textContent='reading your whole map…';b.disabled=true;
+    try{const out=parseJSON(await claude(SYS_SYNTH,summary()+'\n\nNOTES & FEELINGS:\n'+D.things.filter(t=>t.notes.length||t.feelThen.length||t.feelNow.length).map(t=>`${t.name}: then[${t.feelThen}] now[${t.feelNow}] notes: ${t.notes.map(n=>n.text).join(' | ')}`).join('\n')+'\n\nENGAGEMENT (year: irl/online):\n'+JSON.stringify(D.engagement),4000));
+      (out.insights||[]).forEach(i=>D.insights.push({id:uid('i'),date:today(),title:i.title,text:i.text,evidence:i.evidence||[],status:''}));save()}catch(err){alert(err.message)}render()}
+  if(id==='ask'){const q=$('#askq').value.trim();if(!q)return;$('#askout').innerHTML='<p class="mute small">thinking…</p>';
+    try{const a=await claude('Answer the person\'s question about their own lifemap, grounded only in the data. Be concise, specific, neutral; name the entries you rely on.',summary()+'\n\nQUESTION: '+q,1500);
+      $('#askout').innerHTML=`<div class="card" style="margin-top:8px"><p style="white-space:pre-wrap">${esc(a)}</p><button class="sm" id="keepans">Save as insight</button></div>`;$('#askout').dataset.q=q;$('#askout').dataset.a=a}catch(err){$('#askout').innerHTML=`<p class="small" style="color:var(--acc)">${esc(err.message)}</p>`}}
+  if(id==='keepans'){D.insights.push({id:uid('i'),date:today(),title:$('#askout').dataset.q,text:$('#askout').dataset.a,evidence:[],status:''});save();render()}
+  if(b.dataset.ins){const i=D.insights.find(x=>x.id===b.dataset.ins);i.status=b.dataset.s;save();render()}
+  if(b.dataset.delins){D.insights=D.insights.filter(x=>x.id!==b.dataset.delins);save();render()}
+  if(id==='savecfg'){cfg={key:$('#key').value.trim(),model:$('#model').value.trim()||'claude-sonnet-5-5',gh:$('#gh').value.trim(),owner:$('#own').checked};ls.set('lifemap_cfg',cfg);render()}
+  if(id==='publish')publish();
+  if(id==='export'){const s=JSON.stringify(D);$('#io').value=s;try{await navigator.clipboard.writeText(s);b.textContent='Copied ✓'}catch(_){b.textContent='Select the text below'}}
+  if(id==='import'){try{D=norm(JSON.parse($('#io').value));save();render()}catch(_){alert('That isn\'t a valid backup.')}}
+  if(id==='reload'){if(confirmBox('Replace this browser\'s copy with the published version? Unpublished changes are lost.')){localStorage.removeItem('lifemap_data');dirty=false;ls.set('lifemap_dirty',false);D=norm(await (await fetch('data.json?'+Date.now())).json());render()}}
+});
+function confirmBox(m){return window.confirm?confirm(m):true}
+document.addEventListener('input',e=>{
+  if(e.target.id==='q'){filt.q=e.target.value;listThings()}
+  if(e.target.id==='zoom')drawTL();
+});
+document.addEventListener('change',e=>{
+  if(e.target.id==='ft'){filt.type=e.target.value;listThings()}
+  if(e.target.id==='tsel'){traceId=e.target.value||null;render()}
+  if(e.target.dataset.eg){const y=e.target.dataset.eg,k=e.target.dataset.k,v=e.target.value;D.engagement[y]=D.engagement[y]||{};if(v==='')delete D.engagement[y][k];else D.engagement[y][k]=+v;save();drawTL()}
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeThing();if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&e.target.id==='ans')$('#send').click()});
+addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(v&&v!==view){view=v;render()}});
+
+// ---------- boot ----------
+(async()=>{
+  const local=ls.get('lifemap_data',null);
+  if(local&&owner())D=norm(local);
+  else{try{D=norm(await (await fetch('data.json?'+Date.now())).json())}catch(e){D=norm({})}}
+  render();
+})();
+}
+</script>
+</body>
+</html>

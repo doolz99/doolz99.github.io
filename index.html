@@ -1,23 +1,44 @@
-<!doctype html>
-<html lang="en-US">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width" />
-    <title>My test page</title>
-  </head>
-  <body>
-    <h1> DOOLWORLD</h1>
-    <img src="images\doolworld.png" alt="site mockup" />
-    <p>blablablablablablablablablablabla
-        blablablablablablablbalbalbalbalbal
-    </p>
-    <ul>
-        <li>poop</li>
-        <li>shit</li>
-        <li>ass</li>
-        <li>ass</li>
-        <li>sex</li>
-    </ul>
-    <a href="https://www.pornhub.com"> pornhub</a>
-  </body>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DoolWorld</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Patrick+Hand&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#f7f4ec;--ink:#161616;--acc:#ff3d7f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:18px/1.5 "Patrick Hand",system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center}
+header{width:min(760px,92vw);margin-top:5vh}
+#logo{width:100%;height:auto;display:block;filter:url(#boil);animation:bob 3.2s ease-in-out infinite;transform-origin:50% 70%}
+@keyframes bob{0%,100%{transform:translateY(0) rotate(-.6deg)}50%{transform:translateY(-8px) rotate(.6deg)}}
+nav{width:min(760px,92vw);display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px;margin:4vh 0 8vh}
+nav a{display:block;color:var(--ink);text-decoration:none;border:3px solid var(--ink);border-radius:18px 24px 16px 26px/24px 16px 26px 18px;padding:18px 20px;background:#fff;transition:transform .15s}
+nav a:hover,nav a:focus-visible{transform:rotate(-1.5deg) scale(1.03);outline:none;box-shadow:6px 6px 0 var(--acc)}
+nav b{display:block;font-size:30px;line-height:1.1}
+nav span{opacity:.75}
+footer{margin-top:auto;padding:16px;opacity:.5;font-size:15px}
+@media (prefers-reduced-motion:reduce){#logo{animation:none}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="boil"><feTurbulence id="turb" type="fractalNoise" baseFrequency="0.03" numOctaves="2" seed="1"/><feDisplacementMap in="SourceGraphic" scale="5"/></filter>
+</svg>
+<header><img id="logo" src="images/doolworld.png" alt="DoolWorld"></header>
+<nav>
+  <a href="lifemap/"><b>Lifemap</b><span>a map of everyone and everything that shaped me</span></a>
+  <a href="faceme/"><b>Face Me</b><span>quick face-to-face video replies</span></a>
+</nav>
+<footer>doolz99</footer>
+<script>
+{
+  const t=document.getElementById('turb');
+  if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+    let s=1;setInterval(()=>{s=s%6+1;t.setAttribute('seed',s)},140);
+  }
+}
+</script>
+</body>
 </html>
