@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Silence Timer</title>
+<style>
+  body { margin: 0; background: #111; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  #fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(180,0,0,0.45); pointer-events: none; transition: height 0.1s; }
+  #timer { position: absolute; top: 20px; left: 20px; font-size: 42px; font-weight: bold; text-shadow: 0 0 8px #000; }
+  #status { position: absolute; top: 70px; left: 20px; font-size: 24px; color: #0ff; }
+  #subs { position: absolute; bottom: 20px; left: 0; right: 0; text-align: center; font-size: 22px; background: rgba(0,0,0,0.6); padding: 8px; }
+  #question { position: absolute; top: 40%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,0.85); padding: 20px 30px; font-size: 28px; max-width: 80%; text-align: center; display: none; border-radius: 8px; }
+  #controls { position: absolute; top: 20px; right: 20px; }
+  button { background: #333; color: #fff; border: none; padding: 8px 14px; margin-left: 6px; cursor: pointer; border-radius: 4px; }
+  button:hover { background: #555; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="vid" autoplay playsinline muted></video>
+  <div id="fill"></div>
+  <div id="timer">Silence: 0.0s</div>
+  <div id="status">SPEAKING</div>
+  <div id="subs"></div>
+  <div id="question"></div>
+  <div id="controls">
+    <button id="recBtn">Record</button>
+    <button id="resetBtn">Reset Timer</button>
+  </div>
+</div>
+
+<script>
+const SILENCE_LIMIT = 60;
+const QUIET_BEFORE_START = 5;
+const FILLER = ["um","uh","er","ah","like","basically","literally","actually","you know","sort of","kind of","i mean"];
+const SWEARS = ["fuck","fucking","shit","bitch","asshole","cunt","dick","pussy"];
+
+let silenceStart = null;
+let isSpeaking = true;
+let alarmPlayed = false;
+let mediaRecorder = null;
+let chunks = [];
+let recognition = null;
+let lastTranscript = "";
+let fullTranscript = [];
+let lastQuestion = 0;
+const QUESTION_EVERY = 240;
+
+const vid = document.getElementById("vid");
+const fill = document.getElementById("fill");
+const timerEl = document.getElementById("timer");
+const statusEl = document.getElementById("status");
+const subsEl = document.getElementById("subs");
+const questionEl = document.getElementById("question");
+
+function censor(text) {
+  return text.split(/\s+/).map(w => {
+    const clean = w.toLowerCase().replace(/[^a-z]/g,"");
+    return SWEARS.includes(clean) ? "*".repeat(w.length) : w;
+  }).join(" ");
+}
+
+function playTick() {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const o = ctx.createOscillator();
+  const g = ctx.createGain();
+  o.frequency.value = 880;
+  g.gain.value = 0.15;
+  o.connect(g); g.connect(ctx.destination);
+  o.start(); o.stop(ctx.currentTime + 0.04);
+}
+
+function playAlarm() {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const freqs = [1200,900,700,500,350,200];
+  freqs.forEach((f,i) => {
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.frequency.value = f;
+    g.gain.value = 0.4;
+    o.connect(g); g.connect(ctx.destination);
+    o.start(ctx.currentTime + i*0.35);
+    o.stop(ctx.currentTime + i*0.35 + 0.3);
+  });
+}
+
+async function startCam() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  vid.srcObject = stream;
+
+  mediaRecorder = new MediaRecorder(stream);
+  mediaRecorder.ondataavailable = e => chunks.push(e.data);
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(chunks, { type: "video/webm" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `session_${Date.now()}.webm`;
+    a.click();
+    chunks = [];
+  };
+
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SpeechRecognition) {
+    recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.onresult = (e) => {
+      let final = "";
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) final += t;
+        else interim += t;
+      }
+      if (final) {
+        lastTranscript = final;
+        fullTranscript.push(final);
+        const low = final.toLowerCase();
+        if (FILLER.some(f => low.includes(f))) {
+          silenceStart = Date.now()/1000 - 10;
+        }
+      }
+      subsEl.textContent = censor(interim || final || lastTranscript);
+      isSpeaking = true;
+      silenceStart = null;
+      alarmPlayed = false;
+      lastSpeechTime = Date.now() / 1000;
+    };
+    recognition.onend = () => {
+      try { recognition.start(); } catch(e) {}
+    };
+    recognition.onerror = (e) => {
+      if (e.error !== "no-speech") console.log(e.error);
+    };
+    recognition.start();
+  } else {
+    subsEl.textContent = "Speech recognition not supported";
+  }
+}
+
+let lastSpeechTime = Date.now() / 1000;
+
+function loop() {
+  const now = Date.now() / 1000;
+
+  if (now - lastSpeechTime > 1.2) {
+    isSpeaking = false;
+    if (!silenceStart) silenceStart = now;
+  }
+
+  let elapsed = 0;
+  if (!isSpeaking && silenceStart) {
+    const raw = now - silenceStart;
+    if (raw > QUIET_BEFORE_START) elapsed = raw - QUIET_BEFORE_START;
+  }
+
+  const ratio = Math.min(elapsed / SILENCE_LIMIT, 1);
+  fill.style.height = (ratio * 100) + "%";
+  fill.style.opacity = (elapsed > 0 && Math.floor(now * (2 + ratio*8)) % 2) ? "0.7" : "0.35";
+
+  timerEl.textContent = `Silence: ${elapsed.toFixed(1)}s`;
+  timerEl.style.color = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
+  statusEl.textContent = isSpeaking ? "SPEAKING" : "SILENT";
+
+  if (elapsed >= SILENCE_LIMIT && !alarmPlayed) {
+    alarmPlayed = true;
+    playAlarm();
+    fill.style.background = "rgba(220,0,0,0.7)";
+  }
+
+  if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
+    const interval = Math.max(0.15, 1.2 - ratio);
+    if (!loop.lastTick || now - loop.lastTick > interval) {
+      playTick();
+      loop.lastTick = now;
+    }
+  }
+
+  if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 3) {
+    lastQuestion = now;
+    askQuestion();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+async function askQuestion() {
+  const recent = fullTranscript.slice(-6).join(" ");
+  if (recent.length < 30) return;
+  try {
+    const r = await fetch("http://localhost:11434/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "mistral",
+        prompt: `Neutral curious listener. Recent speech:\n"${recent.slice(-1200)}"\nAsk ONE short open follow-up question only:`,
+        stream: false
+      })
+    });
+    const data = await r.json();
+    const q = (data.response || "").split("\n")[0].trim();
+    if (q) {
+      questionEl.textContent = q;
+      questionEl.style.display = "block";
+      const u = new SpeechSynthesisUtterance(q);
+      speechSynthesis.speak(u);
+      setTimeout(() => questionEl.style.display = "none", 22000);
+    }
+  } catch (e) {
+    console.log("Ollama not available", e);
+  }
+}
+
+document.getElementById("recBtn").onclick = () => {
+  if (!mediaRecorder) return;
+  if (mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+    document.getElementById("recBtn").textContent = "Record";
+  } else {
+    mediaRecorder.start();
+    document.getElementById("recBtn").textContent = "Stop Rec";
+  }
+};
+
+document.getElementById("resetBtn").onclick = () => {
+  silenceStart = null;
+  alarmPlayed = false;
+  isSpeaking = true;
+};
+
+startCam().then(() => {
+  loop();
+});
+</script>
+</body>
+</html>
