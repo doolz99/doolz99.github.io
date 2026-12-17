@@ -31,6 +31,7 @@
   <div id="controls">
     <button id="recBtn">Record</button>
     <button id="resetBtn">Reset Timer</button>
+    <button id="askBtn">Ask</button>
   </div>
 </div>
 <canvas id="recCanvas" width="640" height="480"></canvas>
@@ -243,7 +244,6 @@ function loop() {
   timerEl.textContent = `Silence: ${elapsed.toFixed(1)}s`;
   timerEl.style.color = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
 
-  // total only counts while recording
   if (recordingStart) {
     totalEl.textContent = `Total: ${formatTime(now - recordingStart)}`;
   } else {
@@ -267,7 +267,7 @@ function loop() {
 
   if (vid.readyState >= 2) drawFrame();
 
-  if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 3) {
+  if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 2) {
     lastQuestion = now;
     askQuestion();
   }
@@ -276,8 +276,9 @@ function loop() {
 }
 
 async function askQuestion() {
-  const recent = fullTranscript.slice(-6).join(" ");
-  if (recent.length < 30) return;
+  const recent = fullTranscript.slice(-8).join(" ") || "the person has been thinking out loud";
+  questionEl.textContent = "Thinking...";
+  questionEl.style.display = "block";
   try {
     const r = await fetch("http://localhost:11434/api/generate", {
       method: "POST",
@@ -288,16 +289,22 @@ async function askQuestion() {
         stream: false
       })
     });
+    if (!r.ok) throw new Error("Ollama error " + r.status);
     const data = await r.json();
     const q = (data.response || "").split("\n")[0].trim();
     if (q) {
       questionEl.textContent = q;
-      questionEl.style.display = "block";
       const u = new SpeechSynthesisUtterance(q);
       speechSynthesis.speak(u);
-      setTimeout(() => questionEl.style.display = "none", 22000);
+      setTimeout(() => questionEl.style.display = "none", 25000);
+    } else {
+      questionEl.textContent = "No question returned";
     }
-  } catch (e) {}
+  } catch (e) {
+    questionEl.textContent = "Ollama not reachable. Is it running?";
+    console.error(e);
+    setTimeout(() => questionEl.style.display = "none", 8000);
+  }
 }
 
 document.getElementById("recBtn").onclick = () => {
@@ -317,6 +324,10 @@ document.getElementById("resetBtn").onclick = () => {
   silenceStart = null;
   alarmPlayed = false;
   isSpeaking = true;
+};
+
+document.getElementById("askBtn").onclick = () => {
+  askQuestion();
 };
 
 startCam().then(() => loop());
