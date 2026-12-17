@@ -284,7 +284,7 @@ async function askQuestion() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: "mistral",
+        model: "dolphin-mistral",
         prompt: `Neutral curious listener. Recent speech:\n"${recent.slice(-1200)}"\nAsk ONE short open follow-up question only:`,
         stream: false
       })
@@ -301,7 +301,7 @@ async function askQuestion() {
       questionEl.textContent = "No question returned";
     }
   } catch (e) {
-    questionEl.textContent = "Ollama not reachable. Is it running?";
+    questionEl.textContent = "Ollama error: " + e.message;
     console.error(e);
     setTimeout(() => questionEl.style.display = "none", 8000);
   }
