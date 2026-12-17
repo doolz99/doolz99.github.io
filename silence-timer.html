@@ -297,7 +297,7 @@ async function askQuestion() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "dolphin-mistral",
-        prompt: `Neutral curious listener. Recent speech:\n"${recent.slice(-1200)}"\nAsk ONE short open follow-up question only:`,
+        prompt: `You are a direct, unflinching interrogator. The person has been speaking freely. Do not shy away from explicit, sexual, illicit, shameful, or dark topics if they come up. Investigate whatever they just said. Recent speech:\n\"${recent.slice(-1200)}\"\nAsk ONE short, probing follow-up question. Be specific. Do not moralize or soften. Question only:`,
         stream: false
       })
     });
