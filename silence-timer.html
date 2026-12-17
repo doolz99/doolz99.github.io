@@ -106,16 +106,25 @@ function playAlarm() {
 }
 
 function speakInterrogator(text) {
+  speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
-  u.rate = 0.82;
-  u.pitch = 0.55;
+  u.rate = 0.75;
+  u.pitch = 0.4;
   u.volume = 1;
   const voices = speechSynthesis.getVoices();
-  const lowVoice = voices.find(v => /male|david|mark|guy|daniel/i.test(v.name)) || voices.find(v => v.lang.startsWith("en")) || voices[0];
-  if (lowVoice) u.voice = lowVoice;
-  speechSynthesis.cancel();
+  console.log("Available voices:", voices.map(v => v.name));
+  const lowVoice = voices.find(v => /david|mark|guy|daniel|male/i.test(v.name)) 
+    || voices.find(v => v.lang.startsWith("en") && !/female|zira|susan/i.test(v.name))
+    || voices[0];
+  if (lowVoice) {
+    u.voice = lowVoice;
+    console.log("Using voice:", lowVoice.name);
+  }
   speechSynthesis.speak(u);
 }
+
+// preload voices
+speechSynthesis.onvoiceschanged = () => {};
 
 function drawFrame() {
   ctx.save();
