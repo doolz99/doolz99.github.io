@@ -38,6 +38,7 @@
 <script>
 const SILENCE_LIMIT = 60;
 const QUIET_BEFORE_START = 5;
+const SILENCE_GRACE = 2.5; // seconds of no speech before marking silent
 const FILLER = ["um","uh","er","ah","like","basically","literally","actually","you know","sort of","kind of","i mean"];
 const SWEARS = ["fuck","fucking","shit","bitch","asshole","cunt","dick","pussy"];
 
@@ -52,7 +53,6 @@ let fullTranscript = [];
 let lastQuestion = 0;
 const QUESTION_EVERY = 240;
 const sessionStart = Date.now() / 1000;
-let audioStream = null;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
@@ -103,13 +103,11 @@ function playAlarm() {
 }
 
 function drawFrame() {
-  // mirror video onto canvas
   ctx.save();
   ctx.scale(-1, 1);
   ctx.drawImage(vid, -canvas.width, 0, canvas.width, canvas.height);
   ctx.restore();
 
-  // red fill from bottom
   const fillH = parseFloat(fill.style.height) || 0;
   if (fillH > 0) {
     const h = (fillH / 100) * canvas.height;
@@ -117,7 +115,6 @@ function drawFrame() {
     ctx.fillRect(0, canvas.height - h, canvas.width, h);
   }
 
-  // text overlays
   ctx.font = "bold 28px system-ui";
   ctx.fillStyle = timerEl.style.color || "#0f0";
   ctx.fillText(timerEl.textContent, 16, 36);
@@ -147,9 +144,7 @@ async function startCam() {
     audio: true
   });
   vid.srcObject = stream;
-  audioStream = stream;
 
-  // canvas stream for recording (includes overlays)
   const canvasStream = canvas.captureStream(15);
   const audioTrack = stream.getAudioTracks()[0];
   if (audioTrack) canvasStream.addTrack(audioTrack);
@@ -184,19 +179,23 @@ async function startCam() {
         if (e.results[i].isFinal) final += t;
         else interim += t;
       }
-      if (final) {
-        lastTranscript = final;
-        fullTranscript.push(final);
-        const low = final.toLowerCase();
-        if (FILLER.some(f => low.includes(f))) {
-          silenceStart = Date.now()/1000 - 10;
+      // only count as speaking if there's actual content
+      const spoken = (final || interim).trim();
+      if (spoken.length > 1) {
+        if (final) {
+          lastTranscript = final;
+          fullTranscript.push(final);
+          const low = final.toLowerCase();
+          if (FILLER.some(f => low.includes(f))) {
+            silenceStart = Date.now()/1000 - 10;
+          }
         }
+        subsEl.textContent = censor(interim || final || lastTranscript);
+        isSpeaking = true;
+        silenceStart = null;
+        alarmPlayed = false;
+        lastSpeechTime = Date.now() / 1000;
       }
-      subsEl.textContent = censor(interim || final || lastTranscript);
-      isSpeaking = true;
-      silenceStart = null;
-      alarmPlayed = false;
-      lastSpeechTime = Date.now() / 1000;
     };
     recognition.onend = () => { try { recognition.start(); } catch(e) {} };
     recognition.onerror = (e) => { if (e.error !== "no-speech") console.log(e.error); };
@@ -209,7 +208,8 @@ let lastSpeechTime = Date.now() / 1000;
 function loop() {
   const now = Date.now() / 1000;
 
-  if (now - lastSpeechTime > 1.2) {
+  // longer grace period before declaring silence
+  if (now - lastSpeechTime > SILENCE_GRACE) {
     isSpeaking = false;
     if (!silenceStart) silenceStart = now;
   }
@@ -242,7 +242,6 @@ function loop() {
     }
   }
 
-  // draw overlays onto canvas for recording
   if (vid.readyState >= 2) drawFrame();
 
   if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 3) {
@@ -294,6 +293,7 @@ document.getElementById("resetBtn").onclick = () => {
   silenceStart = null;
   alarmPlayed = false;
   isSpeaking = true;
+  lastSpeechTime = Date.now() / 1000;
 };
 
 startCam().then(() => loop());
