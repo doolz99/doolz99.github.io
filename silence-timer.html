@@ -38,12 +38,12 @@
 <script>
 const SILENCE_LIMIT = 60;
 const QUIET_BEFORE_START = 5;
-const SILENCE_GRACE = 2.5; // seconds of no speech before marking silent
+const AUDIO_THRESHOLD = 0.015; // higher = less sensitive to noise
 const FILLER = ["um","uh","er","ah","like","basically","literally","actually","you know","sort of","kind of","i mean"];
 const SWEARS = ["fuck","fucking","shit","bitch","asshole","cunt","dick","pussy"];
 
 let silenceStart = null;
-let isSpeaking = true;
+let isSpeaking = false;
 let alarmPlayed = false;
 let mediaRecorder = null;
 let chunks = [];
@@ -53,6 +53,8 @@ let fullTranscript = [];
 let lastQuestion = 0;
 const QUESTION_EVERY = 240;
 const sessionStart = Date.now() / 1000;
+let audioLevel = 0;
+let analyser = null;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
@@ -145,6 +147,13 @@ async function startCam() {
   });
   vid.srcObject = stream;
 
+  // real audio level analyser
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const source = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  source.connect(analyser);
+
   const canvasStream = canvas.captureStream(15);
   const audioTrack = stream.getAudioTracks()[0];
   if (audioTrack) canvasStream.addTrack(audioTrack);
@@ -179,37 +188,45 @@ async function startCam() {
         if (e.results[i].isFinal) final += t;
         else interim += t;
       }
-      // only count as speaking if there's actual content
-      const spoken = (final || interim).trim();
-      if (spoken.length > 1) {
-        if (final) {
-          lastTranscript = final;
-          fullTranscript.push(final);
-          const low = final.toLowerCase();
-          if (FILLER.some(f => low.includes(f))) {
-            silenceStart = Date.now()/1000 - 10;
-          }
+      if (final) {
+        lastTranscript = final;
+        fullTranscript.push(final);
+        const low = final.toLowerCase();
+        if (FILLER.some(f => low.includes(f))) {
+          silenceStart = Date.now()/1000 - 10;
         }
-        subsEl.textContent = censor(interim || final || lastTranscript);
-        isSpeaking = true;
-        silenceStart = null;
-        alarmPlayed = false;
-        lastSpeechTime = Date.now() / 1000;
       }
+      subsEl.textContent = censor(interim || final || lastTranscript);
     };
     recognition.onend = () => { try { recognition.start(); } catch(e) {} };
-    recognition.onerror = (e) => { if (e.error !== "no-speech") console.log(e.error); };
+    recognition.onerror = () => {};
     recognition.start();
   }
 }
 
-let lastSpeechTime = Date.now() / 1000;
+function getAudioLevel() {
+  if (!analyser) return 0;
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  analyser.getByteTimeDomainData(data);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = (data[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / data.length);
+}
 
 function loop() {
   const now = Date.now() / 1000;
+  audioLevel = getAudioLevel();
 
-  // longer grace period before declaring silence
-  if (now - lastSpeechTime > SILENCE_GRACE) {
+  // speaking only if audio level is clearly above noise floor
+  const speakingNow = audioLevel > AUDIO_THRESHOLD;
+  if (speakingNow) {
+    isSpeaking = true;
+    silenceStart = null;
+    alarmPlayed = false;
+  } else {
     isSpeaking = false;
     if (!silenceStart) silenceStart = now;
   }
@@ -293,7 +310,6 @@ document.getElementById("resetBtn").onclick = () => {
   silenceStart = null;
   alarmPlayed = false;
   isSpeaking = true;
-  lastSpeechTime = Date.now() / 1000;
 };
 
 startCam().then(() => loop());
