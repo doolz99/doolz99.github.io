@@ -52,10 +52,12 @@ let recognition = null;
 let lastTranscript = "";
 let fullTranscript = [];
 let lastQuestion = 0;
-const QUESTION_EVERY = 240;
 let recordingStart = null;
 let audioLevel = 0;
 let analyser = null;
+let wasSpeaking = false;
+let pauseStart = null;
+let nextQuestionAfter = 0;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
@@ -112,19 +114,12 @@ function speakInterrogator(text) {
   u.pitch = 0.4;
   u.volume = 1;
   const voices = speechSynthesis.getVoices();
-  console.log("Available voices:", voices.map(v => v.name));
   const lowVoice = voices.find(v => /david|mark|guy|daniel|male/i.test(v.name)) 
     || voices.find(v => v.lang.startsWith("en") && !/female|zira|susan/i.test(v.name))
     || voices[0];
-  if (lowVoice) {
-    u.voice = lowVoice;
-    console.log("Using voice:", lowVoice.name);
-  }
+  if (lowVoice) u.voice = lowVoice;
   speechSynthesis.speak(u);
 }
-
-// preload voices
-speechSynthesis.onvoiceschanged = () => {};
 
 function drawFrame() {
   ctx.save();
@@ -247,9 +242,12 @@ function loop() {
     isSpeaking = true;
     silenceStart = null;
     alarmPlayed = false;
+    wasSpeaking = true;
+    pauseStart = null;
   } else {
     isSpeaking = false;
     if (!silenceStart) silenceStart = now;
+    if (wasSpeaking && !pauseStart) pauseStart = now;
   }
 
   let elapsed = 0;
@@ -288,9 +286,15 @@ function loop() {
 
   if (vid.readyState >= 2) drawFrame();
 
-  if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 2) {
-    lastQuestion = now;
-    askQuestion();
+  // Dynamic question: after speaking, then pausing 3-8s, and enough time since last question
+  if (pauseStart && fullTranscript.length > 1 && now - lastQuestion > 45) {
+    const pauseLen = now - pauseStart;
+    if (pauseLen > 3 && pauseLen < 12 && Math.random() < 0.015) {
+      lastQuestion = now;
+      pauseStart = null;
+      wasSpeaking = false;
+      askQuestion();
+    }
   }
 
   requestAnimationFrame(loop);
