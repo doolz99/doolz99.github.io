@@ -105,15 +105,14 @@ function playAlarm() {
   });
 }
 
-function speakAggressive(text) {
+function speakInterrogator(text) {
   const u = new SpeechSynthesisUtterance(text);
-  u.rate = 1.25;
-  u.pitch = 1.15;
+  u.rate = 0.82;
+  u.pitch = 0.55;
   u.volume = 1;
-  // try to pick a clearer/louder voice if available
   const voices = speechSynthesis.getVoices();
-  const preferred = voices.find(v => /google|microsoft|david|zira|mark/i.test(v.name)) || voices[0];
-  if (preferred) u.voice = preferred;
+  const lowVoice = voices.find(v => /male|david|mark|guy|daniel/i.test(v.name)) || voices.find(v => v.lang.startsWith("en")) || voices[0];
+  if (lowVoice) u.voice = lowVoice;
   speechSynthesis.cancel();
   speechSynthesis.speak(u);
 }
@@ -307,7 +306,7 @@ async function askQuestion() {
     const q = (data.response || "").split("\n")[0].trim();
     if (q) {
       questionEl.textContent = q;
-      speakAggressive(q);
+      speakInterrogator(q);
       setTimeout(() => questionEl.style.display = "none", 25000);
     } else {
       questionEl.textContent = "No question returned";
