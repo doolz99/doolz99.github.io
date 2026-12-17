@@ -105,6 +105,19 @@ function playAlarm() {
   });
 }
 
+function speakAggressive(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 1.25;
+  u.pitch = 1.15;
+  u.volume = 1;
+  // try to pick a clearer/louder voice if available
+  const voices = speechSynthesis.getVoices();
+  const preferred = voices.find(v => /google|microsoft|david|zira|mark/i.test(v.name)) || voices[0];
+  if (preferred) u.voice = preferred;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
 function drawFrame() {
   ctx.save();
   ctx.scale(-1, 1);
@@ -294,8 +307,7 @@ async function askQuestion() {
     const q = (data.response || "").split("\n")[0].trim();
     if (q) {
       questionEl.textContent = q;
-      const u = new SpeechSynthesisUtterance(q);
-      speechSynthesis.speak(u);
+      speakAggressive(q);
       setTimeout(() => questionEl.style.display = "none", 25000);
     } else {
       questionEl.textContent = "No question returned";
