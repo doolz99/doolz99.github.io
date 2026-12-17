@@ -7,15 +7,16 @@
   body { margin: 0; background: #111; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
   #wrap { position: relative; width: 100vw; height: 100vh; }
   video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
-  #fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(180,0,0,0.45); pointer-events: none; transition: height 0.1s; }
+  #fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(180,0,0,0.45); pointer-events: none; }
   #timer { position: absolute; top: 20px; left: 20px; font-size: 42px; font-weight: bold; text-shadow: 0 0 8px #000; }
   #total { position: absolute; top: 70px; left: 20px; font-size: 22px; color: #ccc; text-shadow: 0 0 6px #000; }
   #status { position: absolute; top: 105px; left: 20px; font-size: 24px; color: #0ff; }
   #subs { position: absolute; bottom: 20px; left: 0; right: 0; text-align: center; font-size: 22px; background: rgba(0,0,0,0.6); padding: 8px; }
   #question { position: absolute; top: 40%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,0.85); padding: 20px 30px; font-size: 28px; max-width: 80%; text-align: center; display: none; border-radius: 8px; }
-  #controls { position: absolute; top: 20px; right: 20px; }
+  #controls { position: absolute; top: 20px; right: 20px; z-index: 10; }
   button { background: #333; color: #fff; border: none; padding: 8px 14px; margin-left: 6px; cursor: pointer; border-radius: 4px; }
   button:hover { background: #555; }
+  canvas { display: none; }
 </style>
 </head>
 <body>
@@ -32,6 +33,7 @@
     <button id="resetBtn">Reset Timer</button>
   </div>
 </div>
+<canvas id="recCanvas" width="640" height="480"></canvas>
 
 <script>
 const SILENCE_LIMIT = 60;
@@ -50,6 +52,7 @@ let fullTranscript = [];
 let lastQuestion = 0;
 const QUESTION_EVERY = 240;
 const sessionStart = Date.now() / 1000;
+let audioStream = null;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
@@ -58,6 +61,8 @@ const totalEl = document.getElementById("total");
 const statusEl = document.getElementById("status");
 const subsEl = document.getElementById("subs");
 const questionEl = document.getElementById("question");
+const canvas = document.getElementById("recCanvas");
+const ctx = canvas.getContext("2d");
 
 function formatTime(secs) {
   const h = Math.floor(secs / 3600);
@@ -74,27 +79,66 @@ function censor(text) {
 }
 
 function playTick() {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
+  const o = actx.createOscillator();
+  const g = actx.createGain();
   o.frequency.value = 880;
   g.gain.value = 0.15;
-  o.connect(g); g.connect(ctx.destination);
-  o.start(); o.stop(ctx.currentTime + 0.04);
+  o.connect(g); g.connect(actx.destination);
+  o.start(); o.stop(actx.currentTime + 0.04);
 }
 
 function playAlarm() {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
   const freqs = [1200,900,700,500,350,200];
   freqs.forEach((f,i) => {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
+    const o = actx.createOscillator();
+    const g = actx.createGain();
     o.frequency.value = f;
     g.gain.value = 0.4;
-    o.connect(g); g.connect(ctx.destination);
-    o.start(ctx.currentTime + i*0.35);
-    o.stop(ctx.currentTime + i*0.35 + 0.3);
+    o.connect(g); g.connect(actx.destination);
+    o.start(actx.currentTime + i*0.35);
+    o.stop(actx.currentTime + i*0.35 + 0.3);
   });
+}
+
+function drawFrame() {
+  // mirror video onto canvas
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.drawImage(vid, -canvas.width, 0, canvas.width, canvas.height);
+  ctx.restore();
+
+  // red fill from bottom
+  const fillH = parseFloat(fill.style.height) || 0;
+  if (fillH > 0) {
+    const h = (fillH / 100) * canvas.height;
+    ctx.fillStyle = fill.style.opacity > 0.5 ? "rgba(180,0,0,0.55)" : "rgba(180,0,0,0.3)";
+    ctx.fillRect(0, canvas.height - h, canvas.width, h);
+  }
+
+  // text overlays
+  ctx.font = "bold 28px system-ui";
+  ctx.fillStyle = timerEl.style.color || "#0f0";
+  ctx.fillText(timerEl.textContent, 16, 36);
+
+  ctx.font = "16px system-ui";
+  ctx.fillStyle = "#ccc";
+  ctx.fillText(totalEl.textContent, 16, 60);
+
+  ctx.font = "18px system-ui";
+  ctx.fillStyle = "#0ff";
+  ctx.fillText(statusEl.textContent, 16, 86);
+
+  if (subsEl.textContent) {
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, canvas.height - 36, canvas.width, 36);
+    ctx.font = "16px system-ui";
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.fillText(subsEl.textContent.slice(0, 60), canvas.width / 2, canvas.height - 14);
+    ctx.textAlign = "left";
+  }
 }
 
 async function startCam() {
@@ -103,14 +147,20 @@ async function startCam() {
     audio: true
   });
   vid.srcObject = stream;
+  audioStream = stream;
+
+  // canvas stream for recording (includes overlays)
+  const canvasStream = canvas.captureStream(15);
+  const audioTrack = stream.getAudioTracks()[0];
+  if (audioTrack) canvasStream.addTrack(audioTrack);
 
   const options = {
     mimeType: "video/webm;codecs=vp8,opus",
-    videoBitsPerSecond: 400000,
+    videoBitsPerSecond: 500000,
     audioBitsPerSecond: 32000
   };
-  mediaRecorder = new MediaRecorder(stream, options);
-  mediaRecorder.ondataavailable = e => chunks.push(e.data);
+  mediaRecorder = new MediaRecorder(canvasStream, options);
+  mediaRecorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   mediaRecorder.onstop = () => {
     const blob = new Blob(chunks, { type: "video/webm" });
     const url = URL.createObjectURL(blob);
@@ -148,15 +198,9 @@ async function startCam() {
       alarmPlayed = false;
       lastSpeechTime = Date.now() / 1000;
     };
-    recognition.onend = () => {
-      try { recognition.start(); } catch(e) {}
-    };
-    recognition.onerror = (e) => {
-      if (e.error !== "no-speech") console.log(e.error);
-    };
+    recognition.onend = () => { try { recognition.start(); } catch(e) {} };
+    recognition.onerror = (e) => { if (e.error !== "no-speech") console.log(e.error); };
     recognition.start();
-  } else {
-    subsEl.textContent = "Speech recognition not supported";
   }
 }
 
@@ -188,7 +232,6 @@ function loop() {
   if (elapsed >= SILENCE_LIMIT && !alarmPlayed) {
     alarmPlayed = true;
     playAlarm();
-    fill.style.background = "rgba(220,0,0,0.7)";
   }
 
   if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
@@ -198,6 +241,9 @@ function loop() {
       loop.lastTick = now;
     }
   }
+
+  // draw overlays onto canvas for recording
+  if (vid.readyState >= 2) drawFrame();
 
   if (now - lastQuestion > QUESTION_EVERY && fullTranscript.length > 3) {
     lastQuestion = now;
@@ -229,9 +275,7 @@ async function askQuestion() {
       speechSynthesis.speak(u);
       setTimeout(() => questionEl.style.display = "none", 22000);
     }
-  } catch (e) {
-    console.log("Ollama not available", e);
-  }
+  } catch (e) {}
 }
 
 document.getElementById("recBtn").onclick = () => {
@@ -240,7 +284,8 @@ document.getElementById("recBtn").onclick = () => {
     mediaRecorder.stop();
     document.getElementById("recBtn").textContent = "Record";
   } else {
-    mediaRecorder.start();
+    chunks = [];
+    mediaRecorder.start(1000);
     document.getElementById("recBtn").textContent = "Stop Rec";
   }
 };
@@ -251,9 +296,7 @@ document.getElementById("resetBtn").onclick = () => {
   isSpeaking = true;
 };
 
-startCam().then(() => {
-  loop();
-});
+startCam().then(() => loop());
 </script>
 </body>
 </html>
