@@ -38,7 +38,7 @@
 <script>
 const SILENCE_LIMIT = 60;
 const QUIET_BEFORE_START = 5;
-const AUDIO_THRESHOLD = 0.015; // higher = less sensitive to noise
+const AUDIO_THRESHOLD = 0.015;
 const FILLER = ["um","uh","er","ah","like","basically","literally","actually","you know","sort of","kind of","i mean"];
 const SWEARS = ["fuck","fucking","shit","bitch","asshole","cunt","dick","pussy"];
 
@@ -52,7 +52,7 @@ let lastTranscript = "";
 let fullTranscript = [];
 let lastQuestion = 0;
 const QUESTION_EVERY = 240;
-const sessionStart = Date.now() / 1000;
+let recordingStart = null;
 let audioLevel = 0;
 let analyser = null;
 
@@ -147,7 +147,6 @@ async function startCam() {
   });
   vid.srcObject = stream;
 
-  // real audio level analyser
   const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   const source = audioCtx.createMediaStreamSource(stream);
   analyser = audioCtx.createAnalyser();
@@ -166,6 +165,7 @@ async function startCam() {
   mediaRecorder = new MediaRecorder(canvasStream, options);
   mediaRecorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   mediaRecorder.onstop = () => {
+    recordingStart = null;
     const blob = new Blob(chunks, { type: "video/webm" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -220,7 +220,6 @@ function loop() {
   const now = Date.now() / 1000;
   audioLevel = getAudioLevel();
 
-  // speaking only if audio level is clearly above noise floor
   const speakingNow = audioLevel > AUDIO_THRESHOLD;
   if (speakingNow) {
     isSpeaking = true;
@@ -243,7 +242,14 @@ function loop() {
 
   timerEl.textContent = `Silence: ${elapsed.toFixed(1)}s`;
   timerEl.style.color = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
-  totalEl.textContent = `Total: ${formatTime(now - sessionStart)}`;
+
+  // total only counts while recording
+  if (recordingStart) {
+    totalEl.textContent = `Total: ${formatTime(now - recordingStart)}`;
+  } else {
+    totalEl.textContent = "Total: 00:00:00";
+  }
+
   statusEl.textContent = isSpeaking ? "SPEAKING" : "SILENT";
 
   if (elapsed >= SILENCE_LIMIT && !alarmPlayed) {
@@ -301,6 +307,7 @@ document.getElementById("recBtn").onclick = () => {
     document.getElementById("recBtn").textContent = "Record";
   } else {
     chunks = [];
+    recordingStart = Date.now() / 1000;
     mediaRecorder.start(1000);
     document.getElementById("recBtn").textContent = "Stop Rec";
   }
