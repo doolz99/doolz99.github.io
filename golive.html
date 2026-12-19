@@ -19,6 +19,7 @@
 <p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
 URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
 <p>Leave blank to use the stage's AI.</p>
+<p><label><input type="checkbox" id="cutout" checked> Put the picture pile behind me (cuts me out of the camera picture; untick on a slow computer)</label></p>
 </details>
 </div>
 <div id="studio" style="display:none">
@@ -62,6 +63,7 @@ async function stageStatus() {
 }
 
 async function initSetup() {
+  try { if (localStorage.lcCutout === "0") $("cutout").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
   SRC = await findStage();
   if (!SRC) { $("stageInfo").textContent = "The stage is offline right now — try again later."; return; }
@@ -260,6 +262,8 @@ function onWindowText(text) {
         .then(d => { if (d.url) onImage(d); else warn(`No picture found for: ${want}`, 5000); })
         .catch(() => warn("Picture search failed.", 5000));
     }
+    else if (live) fetch(SRC + "/mention", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify({ text: add }) }).catch(() => {});
     wordsSinceQuestion += add.split(/\s+/).length;
     if (FILLER.some(f => (" " + add.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
     pushFeed("caption", add);
@@ -489,8 +493,91 @@ function onChapter(c) {
   chapters.push({ hour: c.hour, title: c.title, img });
   if (img) flash = { img, caption: `Hour ${c.hour}: ${c.title}`, until: performance.now() + 10000 };
 }
-function onImage(info) {
-  flash = { img: loadPic(info.url), caption: `${info.query} · ${info.creator}, ${info.license}`, until: performance.now() + 20000 };
+function onImage(info) {           // a 'show me' picture: lands big on the pile
+  onPile({ url: info.url, label: info.query, credit: `${info.creator}, ${info.license}`, count: 1, big: true });
+}
+
+// ---------- the picture pile: everything picturable that's said piles up behind the streamer
+const pile = [];                                                  // bottom first: {url, img, label, size, x, y, rot, born}
+const PILE_MAX = 30;
+let pileCredit = null;
+function onPile(p) {
+  if (onBreak) return;
+  const CH = MID_B - TOP;
+  let e = pile.find(x => x.url === p.url);
+  if (e) pile.splice(pile.indexOf(e), 1); else e = { url: p.url, img: loadPic(p.url) };
+  // small when first said; each repeat comes back bigger and on top; 'show me' lands big
+  const size = (p.big ? 360 : 140 + Math.min(5, (p.count || 1) - 1) * 45) * (0.85 + Math.random() * 0.3);
+  Object.assign(e, { label: p.label, size, rot: (Math.random() - 0.5) * 0.32, born: performance.now(),
+    x: -size * 0.15 + Math.random() * (CAM_W - size * 0.7), y: TOP - size * 0.15 + Math.random() * (CH - size * 0.7) });
+  pile.push(e);
+  while (pile.length > PILE_MAX) pile.shift();                    // the bottom one is long buried by now
+  pileCredit = { text: `${p.label} · ${p.credit || ""}`.slice(0, 90), until: performance.now() + 6000 };
+}
+function drawPile(t, wash) {
+  const n = pile.length;
+  pile.forEach((e, i) => {
+    const img = e.img; if (!img.complete || !img.naturalWidth) return;
+    const asp = Math.min(2, Math.max(0.5, img.naturalWidth / img.naturalHeight));
+    const w = e.size * Math.sqrt(asp), h = e.size / Math.sqrt(asp);
+    const age = t - e.born, land = Math.min(1, age / 350), sc = 1 + (1 - land) * 0.25;
+    ctx.save();
+    ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot); ctx.scale(sc, sc);
+    ctx.globalAlpha = land;
+    ctx.shadowColor = "rgba(0,0,0,0.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
+    ctx.fillStyle = "#fff"; ctx.fillRect(-w / 2 - 5, -h / 2 - 5, w + 10, h + 10);
+    ctx.shadowColor = "transparent";
+    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    const dark = Math.min(0.6, (n - 1 - i) * 0.035);              // older layers sink into the dark
+    if (dark > 0) { ctx.fillStyle = `rgba(0,0,0,${dark})`; ctx.fillRect(-w / 2 - 5, -h / 2 - 5, w + 10, h + 10); }
+    ctx.restore();
+  });
+  if (wash > 0 && n) { ctx.fillStyle = `rgba(255,255,255,${wash * 0.7})`; ctx.fillRect(0, TOP, CAM_W, MID_B - TOP); }
+}
+
+// ---------- cutting the streamer out of the camera picture (runs in this browser)
+let segmenter = null, segOn = false, segBusy = false, lastSeg = 0;
+const maskCv = document.createElement("canvas"), personCv = document.createElement("canvas");
+async function startSegmenter() {
+  try {
+    const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
+    const v = await import(V + "/vision_bundle.mjs");
+    const files = await v.FilesetResolver.forVisionTasks(V + "/wasm");
+    const opts = d => ({ baseOptions: { delegate: d, modelAssetPath:
+      "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite" },
+      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false });
+    try { segmenter = await v.ImageSegmenter.createFromOptions(files, opts("GPU")); }
+    catch (e) { segmenter = await v.ImageSegmenter.createFromOptions(files, opts("CPU")); }
+  } catch (e) { console.warn("cut-out unavailable", e); warn("Couldn't load the cut-out - the pictures will pile up around you instead.", 6000); }
+}
+function updateMask(t) {
+  if (!segmenter || segBusy || t - lastSeg < 66 || cam.readyState < 2) return;      // about 15 times a second
+  segBusy = true; lastSeg = t;
+  try {
+    segmenter.segmentForVideo(cam, t, res => {
+      const m = res.confidenceMasks && res.confidenceMasks[0];
+      if (m) {
+        const w = m.width, h = m.height, f = m.getAsFloat32Array();
+        if (maskCv.width !== w || maskCv.height !== h) { maskCv.width = w; maskCv.height = h; }
+        const mc = maskCv.getContext("2d"), id = mc.createImageData(w, h);
+        for (let i = 0; i < f.length; i++) { const a = Math.min(1, Math.max(0, (f[i] - 0.25) * 2.2)); id.data[i * 4 + 3] = a * 255; }
+        mc.putImageData(id, 0, 0); segOn = true;
+      }
+      if (res.close) res.close();
+    });
+  } catch (e) { console.warn(e); }
+  segBusy = false;
+}
+function drawPerson(vx, vy, vw, vh, CH) {           // the camera, through the mask, mirrored like the main picture
+  if (personCv.width !== CAM_W || personCv.height !== CH) { personCv.width = CAM_W; personCv.height = CH; }
+  const pc = personCv.getContext("2d");
+  pc.globalCompositeOperation = "copy";
+  pc.save(); pc.translate(CAM_W, 0); pc.scale(-1, 1);
+  pc.drawImage(cam, vx, vy - TOP, vw, vh);
+  pc.globalCompositeOperation = "destination-in"; pc.imageSmoothingEnabled = true;
+  pc.drawImage(maskCv, vx, vy - TOP, vw, vh);
+  pc.restore(); pc.globalCompositeOperation = "source-over";
+  ctx.drawImage(personCv, 0, TOP);
 }
 function drawCollage() {
   ctx.fillStyle = "#fff"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h); ctx.strokeStyle = "#999"; ctx.strokeRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
@@ -577,7 +664,26 @@ function frame() {
     const vw = cam.videoWidth, vh = cam.videoHeight, sc = Math.max(CAM_W / vw, CH / vh);
     ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
     ctx.translate(CAM_W, 0); ctx.scale(-1, 1);
-    ctx.drawImage(cam, (CAM_W - vw * sc) / 2, TOP + (CH - vh * sc) / 2, vw * sc, vh * sc); ctx.restore();
+    const vx = (CAM_W - vw * sc) / 2, vy = TOP + (CH - vh * sc) / 2;
+    ctx.drawImage(cam, vx, vy, vw * sc, vh * sc); ctx.restore();
+    if (pile.length) {
+      updateMask(t);
+      ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
+      drawPile(t, ratio);
+      if (segOn) drawPerson(vx, vy, vw * sc, vh * sc, CH);
+      else {                                           // no cut-out: the camera sits framed in the middle of the pile
+        const iw = CAM_W * 0.6, ih = CH * 0.6, ix = (CAM_W - iw) / 2, iy = TOP + (CH - ih) / 2, s2 = Math.max(iw / vw, ih / vh);
+        ctx.fillStyle = "#fff"; ctx.fillRect(ix - 6, iy - 6, iw + 12, ih + 12);
+        ctx.beginPath(); ctx.rect(ix, iy, iw, ih); ctx.clip();
+        ctx.translate(ix + iw, 0); ctx.scale(-1, 1);
+        ctx.drawImage(cam, (iw - vw * s2) / 2, iy + (ih - vh * s2) / 2, vw * s2, vh * s2);
+      }
+      ctx.restore();
+      if (pileCredit && t < pileCredit.until) {          // credit for the newest picture
+        ctx.font = F(12); ctx.fillStyle = "rgba(0,0,0,0.6)"; const tw = ctx.measureText(pileCredit.text).width;
+        ctx.fillRect(6, MID_B - 22, tw + 12, 18); ctx.fillStyle = "#fff"; ctx.fillText(pileCredit.text, 12, MID_B - 9);
+      }
+    }
   }
   if (!onBreak) {
     ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
@@ -691,6 +797,7 @@ function connect(resume) {
       if (m.caption) onServerCaption(m.caption);
       if (m.chapter) onChapter(m.chapter);
       if (m.image) onImage(m.image);
+      if (m.pile) onPile(m.pile);
       if (m.notice) warn(m.notice, 5000);
       if (m.captions === false && !whisper) { setState("Captions moved to this computer."); startWhisper(); }
     };
@@ -793,13 +900,15 @@ $("startBtn").onclick = async () => {
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
   startDrawing(); scheduleGhost();
+  try { localStorage.lcCutout = $("cutout").checked ? "1" : "0"; } catch (e) {}
+  if ($("cutout").checked) startSegmenter();
   if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
   else startWhisper();
   if (!pickMime()) { setState("This browser can't stream. Use Chrome, Edge or Firefox on a computer."); return; }
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, countWords, startChapter };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v };
 initSetup();
 })();
 </script>

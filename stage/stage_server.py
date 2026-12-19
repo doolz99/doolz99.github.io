@@ -41,6 +41,9 @@ DEFAULT_CONFIG = {
     "whisper_python": "",          # Python that has faster-whisper (set by the installer)
     "whisper_model": "medium.en",  # smaller/faster: "small.en", "base.en"
     "whisper_device": "auto",      # auto | cpu | cuda
+    "home_country": "au",          # places in this country win (Salisbury SA, not Salisbury UK)
+    "allow_fair_use_pictures": True,   # false = no game covers, film posters or logos, only free pictures
+    "mapillary_token": "",         # optional free token from mapillary.com for street-level photos of places
 }
 
 
@@ -654,6 +657,8 @@ async def on_server_caption(text):
     m = SHOW_ME.search(text)
     if m:
         asyncio.create_task(show_requested(s, m.group(1).strip(" .,!?")))
+    else:
+        await on_mentions(s, text)
 
 
 # ---------------------------------------------------------------- app
@@ -667,6 +672,7 @@ async def lifespan(_app):
     MAIN_LOOP = asyncio.get_running_loop()
     task = asyncio.create_task(grace_watcher())
     asyncio.create_task(chapter_watcher())
+    asyncio.create_task(library_filler())
 
     async def ai_watch():          # notice if Ollama starts/stops later
         while True:
@@ -835,20 +841,451 @@ async def illustrate(request: Request):
 
 
 async def show_requested(s, query):
+    """'show me ...': that picture lands big on the pile."""
     print(f"== 'show me' heard: {query}")
+    if BLOCKED_WORDS.search(query):
+        await tell_streamer({"notice": f"Not showing: {query}"})
+        return
     await tell_streamer({"notice": f"Looking for a picture of: {query}..."})
-    pic = await run_in_threadpool(find_picture, query)
-    if not pic:
-        await tell_streamer({"notice": f"No picture found for: {query}"})
-    if pic and current is s:
-        info = save_picture(s, pic, f"{run_pics(s.id) + 1:04d}.jpg")
-        add_feed_event(s, "image", f"[image: {info['query']}] {info['creator']}, {info['license']}")
-        await tell_streamer({"image": info, "mode": "flash"})
+    if not hasattr(s, "pile_counts"):
+        await on_mentions(s, "")
+    found = [m for m in mentions(query) if m[0] == "name"] or [("thing", query.lower(), query)]
+    for kind, label, search in found[:2]:
+        key = f"{kind}:{label.lower()}"
+        s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
+        await s.pile_queue.put((kind, label, search, key, True))
+
+
+# ---------------------------------------------------------------- the picture pile
+# Every picturable thing said gets a picture straight away: everyday things from a word list
+# (stage/picwords.txt, plus your own stage/mywords.txt), named places (real photos of that place),
+# and names of games, products, bands, films... (their Wikipedia picture).
+# Pictures are kept in a library on this PC, so each thing is only ever looked up once.
+
+LIBRARY = DATA / "picture-library"
+LIBRARY.mkdir(parents=True, exist_ok=True)
+LIB_INDEX = LIBRARY / "index.json"
+WIKI_API = "https://en.wikipedia.org/w/api.php"
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+FAIR_USE = bool(CFG.get("allow_fair_use_pictures", True))     # game covers, posters, logos from Wikipedia
+HOME_COUNTRY = str(CFG.get("home_country", "au") or "").lower()
+MAPILLARY = str(CFG.get("mapillary_token", "") or "")
+lib_lock = threading.RLock()
+net_lock = threading.Lock()          # one lookup at a time: be polite to the free services
+nominatim_last = [0.0]
+try:
+    LIB = json.loads(LIB_INDEX.read_text(encoding="utf-8"))
+except Exception:
+    LIB = {}
+lib_dirty = [0.0]
+
+
+def lib_save(force=False):
+    with lib_lock:
+        if not force and now() - lib_dirty[0] < 15:
+            return
+        lib_dirty[0] = now()
+        tmp = LIB_INDEX.with_suffix(".tmp")
+        tmp.write_text(json.dumps(LIB, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, LIB_INDEX)
+
+
+def plural_forms(w):
+    last = w.split(" ")[-1]
+    head = w[: len(w) - len(last)]
+    forms = {last, last + "s"}
+    if re.search(r"(s|x|z|ch|sh)$", last):
+        forms.add(last + "es")
+    if re.search(r"[^aeiou]y$", last):
+        forms.add(last[:-1] + "ies")
+    if last.endswith("f"):
+        forms.add(last[:-1] + "ves")
+    if last.endswith("fe"):
+        forms.add(last[:-2] + "ves")
+    irregular = {"mouse": "mice", "goose": "geese", "child": "children", "foot": "feet", "tooth": "teeth",
+                 "sheep": "sheep", "fish": "fish", "deer": "deer", "man": "men", "woman": "women", "person": "people"}
+    if last in irregular:
+        forms.add(irregular[last])
+    return {head + f for f in forms}
+
+
+def load_words():
+    words = {}
+    for f in (STAGE / "picwords.txt", STAGE / "mywords.txt"):
+        if not f.exists():
+            continue
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            word, _, search = line.partition("=")
+            word = word.strip().lower()
+            if not word or BLOCKED_WORDS.search(word):
+                continue
+            for form in plural_forms(word):
+                words[form] = (word, search.strip() or word)
+    return words
+
+
+def refresh_word_list():
+    """Older launchers only update the .py files, so fetch the latest word list here too."""
+    try:
+        data, _ = http_get(CFG["site_url"].rstrip("/") + "/stage/picwords.txt", timeout=15)
+        if len(data) > 1000 and data.lstrip().startswith(b"#"):
+            (STAGE / "picwords.txt").write_bytes(data)
+    except Exception as e:
+        if not (STAGE / "picwords.txt").exists():
+            print("!! Couldn't download the picture word list:", e)
+
+
+refresh_word_list()
+WORDS = load_words()
+print(f"Picture pile: {len(set(WORDS.values()))} words, {len(LIB)} things in the picture library.")
+if not (STAGE / "mywords.txt").exists():
+    try:
+        (STAGE / "mywords.txt").write_text(
+            "# Your own words for the picture pile, one per line (never overwritten by updates).\n"
+            "# 'word = what to search for' picks the picture, e.g.  bingo = blue heeler dog\n", encoding="utf-8")
+    except Exception:
+        pass
+
+ADDRESS = re.compile(r"\b\d+[a-z]?\s+(?:[A-Za-z]+\s+){1,3}(?:street|st|road|rd|avenue|ave|court|ct|crescent|cres|"
+                     r"drive|dr|place|pl|lane|ln|way|terrace|tce|parade|pde|close|grove|boulevard|blvd|highway|hwy|"
+                     r"circuit|cct|square|walk)\b", re.I)
+NOT_NAMES = set("""i i'm i'll i've i'd im it's okay ok yeah yes no oh um uh like so and but the a an
+monday tuesday wednesday thursday friday saturday sunday january february march april may june july august
+september october november december god christmas easter english australian american mum dad mr mrs ms dr
+lord jesus christ hello hey""".split())
+
+
+def mentions(text):
+    """Picturable things in a caption: [(kind, label, search)] where kind is 'thing' or 'name'."""
+    text = ADDRESS.sub(" . ", text)                      # never look up a street address
+    toks = [(m.group(0), m.start()) for m in re.finditer(r"[A-Za-z][A-Za-z0-9'&.-]*[A-Za-z0-9]|[A-Za-z0-9]", text)]
+    out, used = [], set()
+    # names: runs of capitalised words (not the first word of a sentence on its own)
+    i = 0
+    while i < len(toks):
+        w, pos = toks[i]
+        if w[0].isupper() and w.lower().strip("'s") not in NOT_NAMES:
+            j = i
+            while j + 1 < len(toks) and j - i < 3 and (toks[j + 1][0][0].isupper() or toks[j + 1][0][0].isdigit()) \
+                    and toks[j + 1][0].lower() not in NOT_NAMES and not re.search(r"[.!?]\s*$", text[toks[j][1]:toks[j + 1][1]]):
+                j += 1
+            span = " ".join(t for t, _ in toks[i:j + 1]).strip(".")
+            span = re.sub(r"'s$", "", span)
+            sentence_start = i == 0 or re.search(r"[.!?]\s*$", text[:pos])
+            if (j > i or not sentence_start) and len(span) > 2 and not BLOCKED_WORDS.search(span):
+                out.append(("name", span, span))
+                used.update(range(i, j + 1))
+            i = j + 1
+            continue
+        i += 1
+    # everyday things from the word list (longest match first: 'ice cream' before 'cream')
+    i = 0
+    while i < len(toks):
+        hit = None
+        for n in (3, 2, 1):
+            if i + n <= len(toks) and not any(k in used for k in range(i, i + n)):
+                phrase = " ".join(t for t, _ in toks[i:i + n]).lower()
+                if phrase in WORDS:
+                    hit = (n, WORDS[phrase])
+                    break
+        if hit:
+            out.append(("thing", hit[1][0], hit[1][1]))
+            i += hit[0]
+        else:
+            i += 1
+    seen, uniq = set(), []
+    for m in out:
+        k = (m[0], m[1].lower())
+        if k not in seen:
+            seen.add(k)
+            uniq.append(m)
+    return uniq
+
+
+def thumb_info(filename, site=WIKI_API):
+    """Credit and a 640px copy of a Wikipedia/Commons file."""
+    data, _ = http_get(site + "?" + urllib.parse.urlencode({
+        "action": "query", "format": "json", "titles": "File:" + filename, "prop": "imageinfo",
+        "iiprop": "url|extmetadata|mime", "iiurlwidth": 640}))
+    page = next(iter(json.loads(data).get("query", {}).get("pages", {}).values()), {})
+    ii = (page.get("imageinfo") or [{}])[0]
+    meta = ii.get("extmetadata") or {}
+    lic = strip_html((meta.get("LicenseShortName") or {}).get("value", ""))[:30]
+    free = page.get("imagerepository") == "shared" or "non-free" not in (meta.get("NonFree") or {}).get("value", "").lower()
+    if (meta.get("NonFree") or {}).get("value"):
+        free = False
+    return {"url": ii.get("thumburl") or ii.get("url"), "mime": ii.get("mime", ""),
+            "creator": strip_html((meta.get("Artist") or {}).get("value", ""))[:60] or "Wikipedia",
+            "license": lic or ("fair use" if not free else "see source"), "free": free,
+            "source": ii.get("descriptionurl", "")}
+
+
+PERSONISH = re.compile(r"given name|surname|family name|disambiguation|first name|unisex name|masculine name|"
+                       r"feminine name|list of|topics referred to", re.I)
+
+
+def wiki_picture(title, label, allow_people_names=False):
+    """The main picture of the Wikipedia article for a title, or None."""
+    data, _ = http_get(WIKI_API + "?" + urllib.parse.urlencode({
+        "action": "query", "format": "json", "titles": title, "redirects": 1, "prop": "pageimages|pageprops|description",
+        "piprop": "name", "pilicense": "any" if FAIR_USE else "free", "ppprop": "disambiguation"}))
+    page = next(iter(json.loads(data).get("query", {}).get("pages", {}).values()), {})
+    if "missing" in page or "disambiguation" in (page.get("pageprops") or {}):
+        return None
+    desc = page.get("description", "")
+    if (not allow_people_names and PERSONISH.search(desc)) or BLOCKED_WORDS.search(desc + " " + page.get("title", "")):
+        return None
+    name = page.get("pageimage")
+    if not name:
+        return None
+    info = thumb_info(name)
+    if not info["url"] or info["mime"] not in ("image/jpeg", "image/png", "image/webp", "image/svg+xml", "image/gif"):
+        return None
+    if not info["free"] and not FAIR_USE:
+        return None
+    img = download_image(info["url"])
+    if not img:
+        return None
+    return {"bytes": img, "query": label, "title": page.get("title", "")[:80], "creator": info["creator"],
+            "license": info["license"], "source": info["source"] or f"https://en.wikipedia.org/wiki/{urllib.parse.quote(page.get('title', ''))}"}
+
+
+PLACE_CLASSES = {"place", "boundary", "natural", "leisure", "tourism", "historic", "amenity", "aeroway", "railway",
+                 "waterway", "landuse", "man_made", "shop", "building"}
+BAD_PLACE_TYPES = {"road", "house", "house_number", "residential", "street", "postcode", "highway", "yes",
+                   "apartments", "detached", "terrace", "semidetached_house"}
+
+
+def find_place(name):
+    """A real place with this exact name (home country first), or None. Never streets or houses."""
+    for countries, min_importance in ((HOME_COUNTRY, 0.0), ("", 0.45)):
+        if countries == "" and not HOME_COUNTRY:
+            continue
+        wait = 1.1 - (now() - nominatim_last[0])
+        if wait > 0:
+            time.sleep(wait)
+        nominatim_last[0] = now()
+        q = {"q": name, "format": "jsonv2", "limit": 5, "extratags": 1, "addressdetails": 0}
+        if countries:
+            q["countrycodes"] = countries
+        try:
+            data, _ = http_get(NOMINATIM + "?" + urllib.parse.urlencode(q))
+            results = json.loads(data)
+        except Exception as e:
+            print(f"!! place search failed ({name}): {e}")
+            return None
+        for r in results:
+            if r.get("category") not in PLACE_CLASSES or r.get("type") in BAD_PLACE_TYPES \
+                    or r.get("addresstype") in BAD_PLACE_TYPES:
+                continue
+            if (r.get("name") or "").lower() != name.lower():
+                continue
+            if float(r.get("importance") or 0) < min_importance:
+                continue
+            return {"lat": float(r["lat"]), "lon": float(r["lon"]), "kind": r.get("category"),
+                    "type": r.get("type"), "wiki": (r.get("extratags") or {}).get("wikipedia", ""),
+                    "label": r.get("display_name", name)}
+    return None
+
+
+def commons_nearby(lat, lon, n=3):
+    try:
+        data, _ = http_get(COMMONS + "?" + urllib.parse.urlencode({
+            "action": "query", "format": "json", "generator": "geosearch", "ggscoord": f"{lat}|{lon}",
+            "ggsradius": 1500, "ggsnamespace": 6, "ggslimit": 20, "prop": "imageinfo",
+            "iiprop": "url|extmetadata|mime", "iiurlwidth": 640}))
+        pages = list(json.loads(data).get("query", {}).get("pages", {}).values())
+    except Exception:
+        return []
+    out = []
+    for p in sorted(pages, key=lambda p: p.get("index", 99)):
+        ii = (p.get("imageinfo") or [{}])[0]
+        if ii.get("mime") != "image/jpeg" or BLOCKED_WORDS.search(p.get("title", "")):
+            continue
+        img = download_image(ii.get("thumburl") or "")
+        if img:
+            meta = ii.get("extmetadata") or {}
+            out.append({"bytes": img, "title": strip_html(p.get("title", ""))[:80],
+                        "creator": strip_html((meta.get("Artist") or {}).get("value", "unknown"))[:60] or "unknown",
+                        "license": strip_html((meta.get("LicenseShortName") or {}).get("value", "see source"))[:30],
+                        "source": ii.get("descriptionurl", "")})
+        if len(out) >= n:
+            break
+    return out
+
+
+def mapillary_view(lat, lon):
+    if not MAPILLARY:
+        return None
+    try:
+        d = 0.004
+        data, _ = http_get("https://graph.mapillary.com/images?" + urllib.parse.urlencode({
+            "access_token": MAPILLARY, "fields": "thumb_1024_url,creator", "limit": 3,
+            "bbox": f"{lon - d},{lat - d},{lon + d},{lat + d}"}))
+        for r in json.loads(data).get("data", []):
+            img = download_image(r.get("thumb_1024_url", ""))
+            if img:
+                return {"bytes": img, "title": "street view", "license": "CC BY-SA 4.0",
+                        "creator": ((r.get("creator") or {}).get("username") or "Mapillary")[:60],
+                        "source": "https://www.mapillary.com"}
+    except Exception as e:
+        print(f"!! Mapillary failed: {e}")
+    return None
+
+
+def map_tile(lat, lon, zoom=15):
+    import math
+    n = 2 ** zoom
+    x = int((lon + 180) / 360 * n)
+    y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    img = download_image(f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png")
+    return {"bytes": img, "title": "map", "creator": "OpenStreetMap contributors", "license": "ODbL",
+            "source": "https://www.openstreetmap.org/copyright"} if img else None
+
+
+def lib_store(key, pics, kind):
+    """Save pictures for a key into the library. pics: list of picture dicts (may be empty = nothing found)."""
+    entries = []
+    for k, p in enumerate(pics):
+        fname = f"{secrets.token_hex(6)}.jpg"
+        (LIBRARY / fname).write_bytes(p["bytes"])
+        entries.append({"file": fname, **{x: p.get(x, "") for x in ("title", "creator", "license", "source")}})
+    with lib_lock:
+        LIB[key] = {"kind": kind, "pics": entries, "t": now()}
+    lib_save()
+    return LIB[key]
+
+
+def lib_lookup(kind, label, search):
+    """Library entry for a mention, looking it up on the internet if it's new. None if nothing could be found."""
+    key = f"{kind}:{label.lower()}"
+    with lib_lock:
+        hit = LIB.get(key)
+    if hit and (hit["pics"] or now() - hit.get("t", 0) < 7 * 86400):
+        return hit if hit["pics"] else None
+    with net_lock:
+        with lib_lock:
+            hit = LIB.get(key)
+        if hit and hit["pics"]:
+            return hit
+        pics, kind_found = [], kind
+        try:
+            if kind == "thing":
+                p = wiki_picture(search, label) or commons_picture(search) or openverse_picture(search)
+                pics = [p] if p else []
+            else:
+                place = find_place(search)
+                if place:
+                    lead = None
+                    if place["wiki"].startswith("en:"):
+                        lead = wiki_picture(place["wiki"][3:], label, allow_people_names=True)
+                    pics = ([lead] if lead else []) + commons_nearby(place["lat"], place["lon"], 3 if not lead else 2)
+                    if place["kind"] in ("place", "boundary", "tourism", "historic", "leisure"):
+                        sv = mapillary_view(place["lat"], place["lon"])
+                        if sv:
+                            pics.append(sv)
+                    if not pics:
+                        t = map_tile(place["lat"], place["lon"])
+                        pics = [t] if t else []
+                    kind_found = "place" if pics else kind
+                else:
+                    p = wiki_picture(search, label)
+                    pics = [p] if p else []
+        except Exception as e:
+            print(f"!! picture lookup failed ({label}): {e}")
+            return None                              # don't remember a failure caused by the internet
+        entry = lib_store(key, pics, kind_found)
+        print(f"== pile: '{label}' -> " + (f"{len(pics)} picture(s)" if pics else "nothing found"))
+        return entry if pics else None
+
+
+async def on_mentions(s, text, big=False):
+    if not hasattr(s, "pile_counts"):
+        s.pile_counts, s.pile_files, s.pile_queue = {}, {}, asyncio.Queue()
+        asyncio.create_task(pile_worker(s))
+    for kind, label, search in mentions(text):
+        key = f"{kind}:{label.lower()}"
+        s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
+        if s.pile_queue.qsize() > 12:                  # talking faster than pictures arrive: drop the oldest
+            try:
+                s.pile_queue.get_nowait()
+            except Exception:
+                pass
+        await s.pile_queue.put((kind, label, search, key, big))
+
+
+async def pile_worker(s):
+    while current is s:
+        try:
+            kind, label, search, key, big = await asyncio.wait_for(s.pile_queue.get(), 5)
+        except asyncio.TimeoutError:
+            continue
+        entry = await run_in_threadpool(lib_lookup, kind, label, search)
+        if not entry or current is not s:
+            continue
+        n = s.pile_counts.get(key, 1)
+        pic = entry["pics"][(n - 1) % len(entry["pics"])]         # places: each mention shows another photo
+        fkey = (key, pic["file"])
+        if fkey not in s.pile_files:
+            d = s.dir / "pics"
+            d.mkdir(exist_ok=True)
+            name = f"p{len(s.pile_files) + 1:05d}.jpg"
+            try:
+                shutil.copyfile(LIBRARY / pic["file"], d / name)
+            except Exception:
+                continue
+            s.pile_files[fkey] = name
+            try:
+                with open(s.dir / "pile.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": now(), "label": label, "file": name, **{x: pic.get(x, "") for x in
+                                        ("title", "creator", "license", "source")}}, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        await tell_streamer({"pile": {"url": f"/pic/{s.id}/{s.pile_files[fkey]}", "label": label, "count": n,
+                                      "kind": entry["kind"], "big": big,
+                                      "credit": f"{pic.get('creator') or 'unknown'}, {pic.get('license') or 'see source'}"}})
+
+
+async def library_filler():
+    """When nobody is streaming, quietly fetch pictures for the word list, most common words first."""
+    await asyncio.sleep(30)
+    todo = [w for w in dict.fromkeys(v for v in WORDS.values())]
+    done_before = sum(1 for w, _ in todo if f"thing:{w}" in LIB)
+    if done_before < len(todo):
+        print(f"Picture library: {done_before} of {len(todo)} words ready - filling the rest while nobody is live.")
+    reported = done_before
+    for word, search in todo:
+        if f"thing:{word}" in LIB:
+            continue
+        while current is not None:                     # live: leave the internet to the run
+            await asyncio.sleep(30)
+        await run_in_threadpool(lib_lookup, "thing", word, search)
+        await asyncio.sleep(1.0)
+        ready = sum(1 for w, _ in todo if f"thing:{w}" in LIB)
+        if ready - reported >= 200:
+            reported = ready
+            print(f"Picture library: {ready} of {len(todo)} words ready.")
+    lib_save(force=True)
+
+
+@app.post("/mention")
+async def mention(request: Request):
+    """Captions made in the streamer's browser (when the stage isn't captioning) come here for pictures."""
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    if not s or not secrets.compare_digest(tok, s.token):
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    data = await request.json()
+    await on_mentions(s, str(data.get("text", ""))[:600])
+    return {"ok": True}
 
 
 @app.get("/pic/{sid}/{name}")
 async def pic(sid: str, name: str):
-    if not ID_RE.match(sid) or not re.match(r"^(\d{4}|cover_\d{2})\.jpg$", name):
+    if not ID_RE.match(sid) or not re.match(r"^(\d{4}|cover_\d{2}|p\d{5})\.jpg$", name):
         return Response(status_code=404)
     if not ((current and current.id == sid) or sid in past_ids()):
         return Response(status_code=404)

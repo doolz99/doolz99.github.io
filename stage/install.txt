@@ -82,7 +82,8 @@ Ok "Server parts installed"
 Say "2/6  Stage program"
 Invoke-WebRequest "$Site/stage/stage_server.py" -OutFile "$Dir\stage_server.py" -UseBasicParsing
 Invoke-WebRequest "$Site/stage/transcriber.py" -OutFile "$Dir\transcriber.py" -UseBasicParsing
-Ok "stage_server.py, transcriber.py"
+Invoke-WebRequest "$Site/stage/picwords.txt" -OutFile "$Dir\picwords.txt" -UseBasicParsing
+Ok "stage_server.py, transcriber.py, picture word list"
 
 if (-not (Test-Path "$Dir\cloudflared.exe")) {
     Note "Downloading cloudflared (the free tunnel)..."
@@ -281,7 +282,7 @@ cd /d "%~dp0"
 title LiveChallenge stage - close this window to take the stage offline
 :run
 echo Checking for updates...
-powershell -NoProfile -Command "try { `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '$Site/stage/stage_server.py' -OutFile 'stage_server.new' -UseBasicParsing; if ((Get-Item 'stage_server.new').Length -gt 10000) { Move-Item -Force 'stage_server.new' 'stage_server.py'; 'Up to date.' }; Invoke-WebRequest '$Site/stage/transcriber.py' -OutFile 'transcriber.new' -UseBasicParsing; if ((Get-Item 'transcriber.new').Length -gt 1000) { Move-Item -Force 'transcriber.new' 'transcriber.py' } } catch { 'Update check failed - using the current version.' }"
+powershell -NoProfile -Command "try { `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '$Site/stage/stage_server.py' -OutFile 'stage_server.new' -UseBasicParsing; if ((Get-Item 'stage_server.new').Length -gt 10000) { Move-Item -Force 'stage_server.new' 'stage_server.py'; 'Up to date.' }; Invoke-WebRequest '$Site/stage/transcriber.py' -OutFile 'transcriber.new' -UseBasicParsing; if ((Get-Item 'transcriber.new').Length -gt 1000) { Move-Item -Force 'transcriber.new' 'transcriber.py' }; Invoke-WebRequest '$Site/stage/picwords.txt' -OutFile 'picwords.new' -UseBasicParsing; if ((Get-Item 'picwords.new').Length -gt 1000) { Move-Item -Force 'picwords.new' 'picwords.txt' } } catch { 'Update check failed - using the current version.' }"
 "$Py" stage_server.py
 echo.
 echo The stage stopped. Restarting in 10 seconds - close this window to keep it off.
