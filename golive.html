@@ -803,8 +803,9 @@ async function startFaceTracking() {
     const opts = d => ({ baseOptions: { delegate: d, modelAssetPath:
       "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" },
       runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true });
-    try { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("GPU")); }
-    catch (e) { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("CPU")); }
+    // on the processor: the graphics card is kept free for the live captions (5 checks a second is light work)
+    try { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("CPU")); }
+    catch (e) { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("GPU")); }
   } catch (e) { console.warn("face tracking unavailable", e); warn("Couldn't start the look-away tracking.", 5000); }
 }
 function headAngles(m) {                             // yaw / pitch in degrees from the face's transform matrix

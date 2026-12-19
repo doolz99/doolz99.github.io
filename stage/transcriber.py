@@ -56,8 +56,12 @@ def load(name, device):
     # so test it with a warm-up and fall back to the processor if it fails.
     if device in ("auto", "cuda"):
         try:
-            m = WhisperModel(name, device="cuda", compute_type="float16")
-            warm(m)
+            try:                                  # 8-bit weights: about half the graphics memory, nearly the same accuracy
+                m = WhisperModel(name, device="cuda", compute_type="int8_float16")
+                warm(m)
+            except Exception:
+                m = WhisperModel(name, device="cuda", compute_type="float16")
+                warm(m)
             return m, "graphics card"
         except Exception as e:
             print(f"Graphics card not usable for captions ({str(e)[:120]}) - using the processor.", file=sys.stderr)
@@ -116,8 +120,7 @@ def main():
                         if phrases.full():
                             try:
                                 phrases.get_nowait()
-                                print("Captions are falling behind - try a smaller model (small.en) in stage-config.json",
-                                      file=sys.stderr)
+                                print("Captions are falling behind - a phrase was skipped", file=sys.stderr)
                             except queue.Empty:
                                 pass
                         phrases.put(audio)
@@ -125,7 +128,9 @@ def main():
 
     threading.Thread(target=segmenter, daemon=True).start()
 
-    beam = 5 if used == "graphics card" else 2
+    max_beam = 3 if used == "graphics card" else 2
+    beam = max_beam
+    load_avg = 0.5                    # recent seconds of work per second of speech
     try:
         hotwords_ok = ["hotwords" in inspect.signature(model.transcribe).parameters]
     except Exception:
@@ -135,6 +140,15 @@ def main():
     stats = []
     while True:
         audio = phrases.get()
+        # behind? join whatever else is waiting into one go (cheaper than one by one) instead of skipping it
+        extra = []
+        while not phrases.empty() and len(audio) + sum(len(a) for a in extra) < RATE * 25:
+            try:
+                extra.append(phrases.get_nowait())
+            except queue.Empty:
+                break
+        if extra:
+            audio = np.concatenate([audio] + extra)
         t0 = time.time()
         opts = dict(language="en", beam_size=beam, condition_on_previous_text=False, without_timestamps=True,
                     initial_prompt=context[-300:] or None)
@@ -159,11 +173,19 @@ def main():
             print("transcribe error:", e, file=sys.stderr)
             continue
         took = time.time() - t0
-        stats.append(took / max(0.1, len(audio) / RATE))
+        ratio = took / max(0.1, len(audio) / RATE)
+        stats.append(ratio)
+        # ease off when struggling, step back up when there's room (beam = how many readings it compares)
+        load_avg = load_avg * 0.7 + ratio * 0.3
+        if (load_avg > 0.7 or extra) and beam > 1:
+            beam = 1
+            print(f"captions: easing off to keep up ({load_avg:.2f}s of work per second)", file=sys.stderr)
+        elif load_avg < 0.35 and phrases.empty() and beam < max_beam:
+            beam += 1
         if len(stats) == 20:
             avg = sum(stats) / len(stats)
-            verdict = "keeping up" if avg < 0.6 else "only just keeping up" if avg < 1 else "FALLING BEHIND - use small.en"
-            print(f"captions: {used}, {avg:.2f}s of work per second of speech ({verdict})", file=sys.stderr)
+            verdict = "keeping up" if avg < 0.6 else "only just keeping up" if avg < 1 else "struggling - small.en would be lighter"
+            print(f"captions: {used}, {avg:.2f}s of work per second of speech ({verdict}, beam {beam})", file=sys.stderr)
             stats = []
         if text:
             context = (context + " " + text)[-600:]

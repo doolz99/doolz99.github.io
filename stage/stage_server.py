@@ -933,7 +933,7 @@ def start_transcriber(model=None, device=None):
             line = raw.decode("utf-8", "replace").rstrip()
             if line and "Warning" not in line and "%|" not in line:
                 print("[captions]", line)
-            if "falling behind" in line.lower() or "FALLING BEHIND" in line:
+            if "falling behind" in line.lower() or "easing off" in line.lower():
                 caption_strained("falling behind")
 
     def outs(p):
