@@ -665,8 +665,16 @@ function onPile(p) {
   if (e.video) { try { e.img.currentTime = 0; e.img.play(); } catch (er) {} }
   // small when first said; each repeat comes back bigger and on top; 'show me' lands big
   const size = (p.big ? 360 : 140 + Math.min(5, (p.count || 1) - 1) * 45) * (0.85 + Math.random() * 0.3);
-  Object.assign(e, { label: p.label, size, rot: (Math.random() - 0.5) * 0.32, born: performance.now(),
-    x: -size * 0.15 + Math.random() * (CAM_W - size * 0.7), y: TOP - size * 0.15 + Math.random() * (CH - size * 0.7) });
+  // somewhere that doesn't overlap the page (worst case for size: a wide picture, so check a generous box)
+  const bw = size * 1.6, bh = size * 1.6;                          // includes the tilt
+  let x = 0, y = 0;
+  for (let k = 0; k < 40; k++) {
+    x = -bw * 0.1 + Math.random() * (CAM_W - bw * 0.8); y = TOP - bh * 0.1 + Math.random() * (CH - bh * 0.8);
+    const cx = x + size / 2, cy = y + size / 2;                     // drawn centred on (x + w/2, y + h/2)
+    if (cx + bw / 2 < PAGE.x - 8 || cy + bh / 2 < PAGE.y - 8) break;
+    if (k === 39) { x = Math.random() * Math.max(0, PAGE.x - 8 - bw); }   // give up on luck: left of the page
+  }
+  Object.assign(e, { label: p.label, size, rot: (Math.random() - 0.5) * 0.32, born: performance.now(), x, y });
   pile.push(e);
   while (pile.length > PILE_MAX) dropGif(pile.shift());           // the bottom one is long buried by now
   const vids = pile.filter(x => x.video);                          // only the newest few GIFs keep moving
@@ -694,7 +702,7 @@ function drawPile(t, wash) {
     const asp = Math.min(2, Math.max(0.5, iw / ih));
     const w = e.size * Math.sqrt(asp), h = e.size / Math.sqrt(asp);
     ctx.save();                                                   // no animation: it's just there
-    ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot);
+    ctx.translate(e.x + e.size / 2, e.y + e.size / 2); ctx.rotate(e.rot);   // centred on its spot
     // see-through, so everything layers into each other; older layers fade further
     ctx.globalAlpha = PILE_OPACITY * Math.max(0.3, 1 - (n - 1 - i) * 0.035);
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
