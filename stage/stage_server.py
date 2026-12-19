@@ -429,7 +429,14 @@ MOVE_INSTRUCTIONS = {
     "topic": "They just started a new topic (named above). Ask an opening question that gets them going on it.",
     "stuck": "They have been going quiet a lot (see the facts). Gently ask what is getting in the way, or offer a fresh way in.",
     "open": "Ask an open, personal question that follows on from what they have been saying.",
+    "provoke": "Ask a bold, lurid, uncomfortable question that follows from what they've been saying: secrets, "
+               "vices, embarrassing moments, grudges, guilty pleasures, taboo opinions, dark thoughts, weird desires, "
+               "the thing they'd never say at a dinner party. Make it hard to dodge.",
 }
+SPICY = ("STYLE: spicy. This streamer opted in to a provocative interviewer. Be nosy, cheeky and unfiltered - push for "
+         "the juicy, sordid, shameful or taboo side of what they're talking about. Swearing is fine. Limits that "
+         "always apply: no questions about self-harm or suicide; nothing sexual about anyone under 18 or about their "
+         "childhood; if they sound genuinely upset or distressed, ease off and be kind instead.\n")
 
 
 def ollama_call(path, body=None, timeout=10):
@@ -533,8 +540,10 @@ def interview_context(s, silent_for=0, long_silences=0):
             "topic": topic, "topic_fresh": topic_fresh, "silent_for": silent_for, "long_silences": long_silences}
 
 
-def choose_move(c, last_move):
+def choose_move(c, last_move, spicy=False):
     w = {"open": 1, "deepen": 2, "concrete": 1}
+    if spicy:
+        w["provoke"] = 5
     if c["words_since_q"] >= 60:
         w["deepen"] += 3; w["concrete"] += 2
     if c["words_since_q"] < 12:
@@ -558,8 +567,10 @@ def choose_move(c, last_move):
     return "open"
 
 
-def ask_ai(move, c, last_question):
+def ask_ai(move, c, last_question, spicy=False, passed=""):
     facts = []
+    if passed:
+        facts.append(f'They chose to pass on your last question ("{passed[:160]}") - go somewhere different')
     if c["topic"]:
         facts.append(f'The topic they chose: "{c["topic"]}"')
     if c["repeated"]:
@@ -570,7 +581,8 @@ def ask_ai(move, c, last_question):
         facts.append(f"They have been silent for {int(c['silent_for'])} seconds right now")
     prompt = ("You are a calm, curious interviewer in a live challenge where someone thinks out loud for 24 hours. "
               "You are not judging them. Be direct but human.\n"
-              "IMPORTANT: the transcript comes from speech recognition and has mistakes. Respond to the overall gist, "
+              + (SPICY if spicy else "")
+              + "IMPORTANT: the transcript comes from speech recognition and has mistakes. Respond to the overall gist, "
               "never to a single odd word. Do not quote their words back unless they appear in the repeated-words "
               "list. If you are unsure what they meant, you may say 'it sounded like...'.\n"
               + (f'What they have been saying lately: "{c["recent"]}"\n' if c["recent"] else "")
@@ -2096,8 +2108,10 @@ async def ask(request: Request):
                 except (TypeError, ValueError):
                     return 0.0
             c = interview_context(s, num("silent_for"), int(num("long_silences")))
-            move = choose_move(c, getattr(s, "last_move", ""))
-            q = await run_in_threadpool(ask_ai, move, c, str(data.get("last_question", "")) or s.last_question)
+            spicy = data.get("style") == "spicy"
+            move = choose_move(c, getattr(s, "last_move", ""), spicy)
+            q = await run_in_threadpool(ask_ai, move, c, str(data.get("last_question", "")) or s.last_question,
+                                        spicy, str(data.get("passed", ""))[:200])
             s.last_move = move
             print(f"== question ({move}): {q}")
         except Exception as e:

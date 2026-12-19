@@ -19,6 +19,7 @@
 <p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
 URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
 <p>Leave blank to use the stage's AI.</p>
+<p><label><input type="checkbox" id="spicy"> Spicy interviewer: nosy, lurid, uncomfortable questions (say "pass" to skip one)</label></p>
 <p><label><input type="checkbox" id="school" checked> School flashback sounds while I'm silent (use headphones so the mic doesn't pick them up)</label></p>
 <p><label><input type="checkbox" id="cutout" checked> Put the picture pile behind me (cuts me out of the camera picture; untick on a slow computer)</label></p>
 </details>
@@ -64,6 +65,7 @@ async function stageStatus() {
 }
 
 async function initSetup() {
+  try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; } catch (e) {}
   try { if (localStorage.lcCutout === "0") $("cutout").checked = false; if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
   SRC = await findStage();
@@ -345,6 +347,7 @@ let wordsSinceQuestion = 0;
 // Captions made on the stage PC (Whisper medium). Already saved to the transcript there.
 function onServerCaption(text) {
   if (!text || onBreak) return;
+  checkPass(text);
   subText = text; subShownAt = performance.now();
   transcript.push({ t: Date.now() / 1000, text });
   countWords(text); addToPage("p", text);
@@ -359,6 +362,7 @@ function onWindowText(text) {
   const add0 = add;
   add = add ? takeTopic(add) : add;
   if (add0 && !add) return;
+  if (add) checkPass(add);
   if (add && add.length > 1 && !HALLUCINATIONS.test(add)) {
     transcript.push({ t: Date.now() / 1000, text: add });
     countWords(add); addToPage("p", add);
@@ -410,6 +414,14 @@ function longSilences() {                          // times you went quiet for 3
 // ---------------------------------------------------------------- questions
 let question = "", questionAt = 0, lastAsk = 0, lastCallback = Date.now() / 1000, asking = false;
 
+let passedQ = "";
+const PASS = /^\W*(?:i\W*ll\s+)?(?:pass|skip|skip it|next question|no comment)\W*$/i;
+function checkPass(text) {          // "pass" right after a question: drop it and ask something else
+  if (question && PASS.test(text) && performance.now() - questionAt < 90000) {
+    passedQ = question; question = ""; setTimeout(() => ask(true), 1200); return true;
+  }
+  return false;
+}
 async function ask(manual = false) {
   if (asking || onBreak) return;
   const url = $("ollamaUrl").value.trim();
@@ -437,7 +449,8 @@ async function ask(manual = false) {
         method: "POST", signal: ctl.signal,
         headers: { "Content-Type": "application/json", "x-session-token": token },
         body: JSON.stringify({ last_question: question, silent_for: silenceStart ? nowS - silenceStart : 0,
-                               long_silences: longSilences() })
+                               long_silences: longSilences(), style: $("spicy").checked ? "spicy" : "normal",
+                               passed: passedQ })
       });
       clearTimeout(timer);
       const d = await r.json();
@@ -447,7 +460,7 @@ async function ask(manual = false) {
   lastAsk = Date.now() / 1000;
   if (q && !onBreak) {
     if (move === "callback") lastCallback = lastAsk;
-    question = q; questionAt = performance.now(); wordsSinceQuestion = 0;
+    question = q; questionAt = performance.now(); wordsSinceQuestion = 0; passedQ = "";
     speak(q);
     pushFeed("question", q);
     addToPage("q", q);
@@ -1084,7 +1097,7 @@ $("startBtn").onclick = async () => {
   startDrawing(); scheduleGhost();
   try { localStorage.lcCutout = $("cutout").checked ? "1" : "0"; } catch (e) {}
   if ($("cutout").checked) startSegmenter();
-  try { localStorage.lcSchool = $("school").checked ? "1" : "0"; } catch (e) {}
+  try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; } catch (e) {}
   loadSchool();
   if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
   else startWhisper();
