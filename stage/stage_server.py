@@ -964,18 +964,30 @@ def load_words():
 
 
 def refresh_word_list():
-    """Older launchers only update the .py files, so fetch the latest word list here too."""
+    """Older launchers only update the .py files, so fetch the latest word lists here too."""
+    for name in ("picwords.txt", "commonwords.txt"):
+        try:
+            data, _ = http_get(CFG["site_url"].rstrip("/") + "/stage/" + name, timeout=15)
+            if len(data) > 1000 and data.lstrip().startswith(b"#"):
+                (STAGE / name).write_bytes(data)
+        except Exception as e:
+            if not (STAGE / name).exists():
+                print(f"!! Couldn't download {name}:", e)
+
+
+def load_common():
     try:
-        data, _ = http_get(CFG["site_url"].rstrip("/") + "/stage/picwords.txt", timeout=15)
-        if len(data) > 1000 and data.lstrip().startswith(b"#"):
-            (STAGE / "picwords.txt").write_bytes(data)
-    except Exception as e:
-        if not (STAGE / "picwords.txt").exists():
-            print("!! Couldn't download the picture word list:", e)
+        return [l.strip() for l in (STAGE / "commonwords.txt").read_text(encoding="utf-8").splitlines()
+                if l.strip() and not l.startswith("#")]
+    except Exception:
+        return []
 
 
 refresh_word_list()
 WORDS = load_words()
+_common = load_common()
+COMMON = set(_common)          # everyday words; anything rarer gets looked up on Wikipedia (gremlin, minecraft...)
+VERY_COMMON = set(_common[:1500])   # 'now', 'so', 'well'... never names on their own, even with a capital
 print(f"Picture pile: {len(set(WORDS.values()))} words, {len(LIB)} things in the picture library.")
 if not (STAGE / "mywords.txt").exists():
     try:
@@ -991,7 +1003,10 @@ ADDRESS = re.compile(r"\b\d+[a-z]?\s+(?:[A-Za-z]+\s+){1,3}(?:street|st|road|rd|a
 NOT_NAMES = set("""i i'm i'll i've i'd im it's okay ok yeah yes no oh um uh like so and but the a an
 monday tuesday wednesday thursday friday saturday sunday january february march april may june july august
 september october november december god christmas easter english australian american mum dad mr mrs ms dr
-lord jesus christ hello hey""".split())
+lord jesus christ hello hey um uh uhm hmm mhm mmm er erm ah ahh lol haha yep nah gonna wanna gotta""".split())
+MEDIA_HINT = {"movie": "film", "movies": "film", "film": "film", "game": "video game", "games": "video game",
+              "band": "band", "show": "TV series", "series": "TV series", "song": "song", "album": "album",
+              "book": "novel", "novel": "novel", "anime": "TV series", "cartoon": "TV series"}
 
 
 def mentions(text):
@@ -1003,7 +1018,7 @@ def mentions(text):
     i = 0
     while i < len(toks):
         w, pos = toks[i]
-        if w[0].isupper() and w.lower().strip("'s") not in NOT_NAMES:
+        if w[0].isupper() and re.sub(r"'s$", "", w.lower()) not in NOT_NAMES:
             j = i
             while j + 1 < len(toks) and j - i < 3 and (toks[j + 1][0][0].isupper() or toks[j + 1][0][0].isdigit()) \
                     and toks[j + 1][0].lower() not in NOT_NAMES and not re.search(r"[.!?]\s*$", text[toks[j][1]:toks[j + 1][1]]):
@@ -1011,8 +1026,12 @@ def mentions(text):
             span = " ".join(t for t, _ in toks[i:j + 1]).strip(".")
             span = re.sub(r"'s$", "", span)
             sentence_start = i == 0 or re.search(r"[.!?]\s*$", text[:pos])
-            if (j > i or not sentence_start) and len(span) > 2 and not BLOCKED_WORDS.search(span):
-                out.append(("name", span, span))
+            # a lone capitalised word starting a sentence only counts if it isn't an everyday word
+            ok = (j > i or not sentence_start or (w.lower() not in COMMON and w.lower() not in WORDS)) \
+                and not (j == i and w.lower() in VERY_COMMON)
+            if ok and len(span) > 2 and not BLOCKED_WORDS.search(span):
+                nxt = toks[j + 1][0].lower() if j + 1 < len(toks) else ""
+                out.append(("name", span, span + ("|" + MEDIA_HINT[nxt] if nxt in MEDIA_HINT else "")))
                 used.update(range(i, j + 1))
             i = j + 1
             continue
@@ -1030,8 +1049,14 @@ def mentions(text):
         if hit:
             out.append(("thing", hit[1][0], hit[1][1]))
             i += hit[0]
-        else:
-            i += 1
+            continue
+        w = toks[i][0].lower()
+        if i not in used and w.isalpha() and len(w) >= 4 and COMMON and w not in COMMON and w not in NOT_NAMES \
+                and not (w.endswith("s") and w[:-1] in COMMON) and not re.search(r"(ing|ly|ed)$", w) \
+                and not BLOCKED_WORDS.search(w):
+            nxt = toks[i + 1][0].lower() if i + 1 < len(toks) else ""
+            out.append(("name", w, w + ("|" + MEDIA_HINT[nxt] if nxt in MEDIA_HINT else "")))   # rare word: try Wikipedia
+        i += 1
     seen, uniq = set(), []
     for m in out:
         k = (m[0], m[1].lower())
@@ -1217,7 +1242,8 @@ def lib_lookup(kind, label, search):
                 p = wiki_picture(search, label) or commons_picture(search) or openverse_picture(search)
                 pics = [p] if p else []
             else:
-                place = find_place(search)
+                search, _, hint = search.partition("|")
+                place = None if hint else find_place(search)
                 if place:
                     lead = None
                     if place["wiki"].startswith("en:"):
@@ -1232,9 +1258,10 @@ def lib_lookup(kind, label, search):
                         pics = [t] if t else []
                     kind_found = "place" if pics else kind
                 else:
-                    p = wiki_picture(search, label)
+                    p = (wiki_picture(f"{search} ({hint})", label) if hint else None) or wiki_picture(search, label)
                     pics = [p] if p else []
         except TooMany:
+            print(f"== pile: '{label}' skipped - picture sites asked to slow down")
             return None
         except Exception as e:
             print(f"!! picture lookup failed ({label}): {e}")
