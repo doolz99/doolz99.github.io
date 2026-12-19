@@ -597,25 +597,42 @@ function onImage(info) {           // a 'show me' picture: lands big on the pile
 // ---------- the picture pile: everything picturable that's said piles up behind the streamer
 const pile = [];                                                  // bottom first: {url, img, label, size, x, y, rot, born}
 const PILE_MAX = 30;
-let pileCredit = null;
+let pileCredit = null, pileHasGif = false;
 function onPile(p) {
   if (onBreak) return;
   const CH = MID_B - TOP;
   let e = pile.find(x => x.url === p.url);
-  if (e) pile.splice(pile.indexOf(e), 1); else e = { url: p.url, img: loadPic(p.url) };
+  if (e) pile.splice(pile.indexOf(e), 1); else e = { url: p.url, img: p.video ? loadGif(p.url) : loadPic(p.url), video: !!p.video };
+  if (e.video) { try { e.img.currentTime = 0; e.img.play(); } catch (er) {} }
   // small when first said; each repeat comes back bigger and on top; 'show me' lands big
   const size = (p.big ? 360 : 140 + Math.min(5, (p.count || 1) - 1) * 45) * (0.85 + Math.random() * 0.3);
   Object.assign(e, { label: p.label, size, rot: (Math.random() - 0.5) * 0.32, born: performance.now(),
     x: -size * 0.15 + Math.random() * (CAM_W - size * 0.7), y: TOP - size * 0.15 + Math.random() * (CH - size * 0.7) });
   pile.push(e);
-  while (pile.length > PILE_MAX) pile.shift();                    // the bottom one is long buried by now
+  while (pile.length > PILE_MAX) dropGif(pile.shift());           // the bottom one is long buried by now
+  const vids = pile.filter(x => x.video);                          // only the newest few GIFs keep moving
+  vids.slice(0, Math.max(0, vids.length - 6)).forEach(x => { try { x.img.pause(); } catch (er) {} });
   pileCredit = { text: `${p.label} · ${p.credit || ""}`.slice(0, 90), until: performance.now() + 6000 };
 }
+const gifBox = document.createElement("div");                     // GIF videos play here, off screen
+gifBox.style.cssText = "position:fixed;left:-10px;top:-10px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none";
+document.body.appendChild(gifBox);
+function loadGif(url) {
+  const v = document.createElement("video");
+  v.crossOrigin = "anonymous"; v.muted = true; v.loop = true; v.playsInline = true; v.autoplay = true;
+  v.src = SRC + url; gifBox.appendChild(v); v.play().catch(() => {});
+  return v;
+}
+function dropGif(e) { if (e && e.video) { try { e.img.pause(); e.img.remove(); } catch (er) {} } }
 function drawPile(t, wash) {
   const n = pile.length;
+  let anyGif = false;
   pile.forEach((e, i) => {
-    const img = e.img; if (!img.complete || !img.naturalWidth) return;
-    const asp = Math.min(2, Math.max(0.5, img.naturalWidth / img.naturalHeight));
+    const img = e.img;
+    const iw = e.video ? img.videoWidth : img.naturalWidth, ih = e.video ? img.videoHeight : img.naturalHeight;
+    if (e.video ? img.readyState < 2 : (!img.complete || !iw)) return;
+    if (e.video) anyGif = true;
+    const asp = Math.min(2, Math.max(0.5, iw / ih));
     const w = e.size * Math.sqrt(asp), h = e.size / Math.sqrt(asp);
     ctx.save();                                                   // no animation: it's just there
     ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot);
@@ -628,6 +645,7 @@ function drawPile(t, wash) {
     ctx.restore();
   });
   if (wash > 0 && n) { ctx.fillStyle = `rgba(255,255,255,${wash * 0.7})`; ctx.fillRect(0, TOP, CAM_W, MID_B - TOP); }
+  pileHasGif = anyGif;
 }
 
 // ---------- cutting the streamer out of the camera picture (runs in this browser)
@@ -775,6 +793,11 @@ function frame() {
         ctx.drawImage(cam, (iw - vw * s2) / 2, iy + (ih - vh * s2) / 2, vw * s2, vh * s2);
       }
       ctx.restore();
+      if (pileHasGif) {                                  // KLIPY asks for its name to be shown with its GIFs
+        ctx.font = F(12); const kt = "GIFs by KLIPY", kw = ctx.measureText(kt).width;
+        ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(CAM_W - kw - 18, MID_B - 22, kw + 12, 18);
+        ctx.fillStyle = "#fff"; ctx.fillText(kt, CAM_W - kw - 12, MID_B - 9);
+      }
       if (pileCredit && t < pileCredit.until) {          // credit for the newest picture
         ctx.font = F(12); ctx.fillStyle = "rgba(0,0,0,0.6)"; const tw = ctx.measureText(pileCredit.text).width;
         ctx.fillRect(6, MID_B - 22, tw + 12, 18); ctx.fillStyle = "#fff"; ctx.fillText(pileCredit.text, 12, MID_B - 9);

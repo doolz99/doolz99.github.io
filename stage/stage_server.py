@@ -44,6 +44,8 @@ DEFAULT_CONFIG = {
     "home_country": "au",          # places in this country win (Salisbury SA, not Salisbury UK)
     "allow_fair_use_pictures": True,   # false = no game covers, film posters or logos, only free pictures
     "mapillary_token": "",         # optional free token from mapillary.com for street-level photos of places
+    "klipy_key": "",               # free key from klipy.com/developers: turns on GIFs in the picture pile
+    "klipy_filter": "medium",      # KLIPY content filter: off | low | medium | high
 }
 
 
@@ -51,7 +53,10 @@ def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
         try:
-            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+            mine = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            cfg.update(mine)
+            if any(k not in mine for k in DEFAULT_CONFIG):   # add new settings to the file so they can be filled in
+                CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         except Exception as e:
             print("!! stage-config.json could not be read:", e)
     else:
@@ -661,8 +666,10 @@ async def pictures_from_text(s, text):
     """'show me ...' requests first, otherwise everything picturable in what was said."""
     asks = []
     for m in SHOW_ME.finditer(text):                   # "show me X show me Y" -> X, Y (each just once)
-        for q in re.split(r"\b(?:show me|show us|picture of|pull up|image of)\b|[.,!?]", m.group(1), flags=re.I):
+        gif = bool(re.match(r"\s*(?:gifs?\s+of|(?:show me|show us|pull up)\s+(?:a |an |some )?gifs?\b)", m.group(0), re.I))
+        for q in re.split(r"\b(?:show me|show us|picture of|pull up|image of|gifs? of)\b|[.,!?]", m.group(1), flags=re.I):
             q = re.sub(r"^(?:a|an|the|some|me)\s+", "", q.strip(), flags=re.I)
+            q = ("gif of " + q) if gif and q.strip() else q
             q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip()
             q = re.sub(r"(\s+(?:and|then|please|now|for me|for us|real quick|quickly))+$", "", q, flags=re.I).strip()
             if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
@@ -704,7 +711,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # ---------------------------------------------------------------- pictures (Openverse) + hourly chapters
 
 OPENVERSE = "https://api.openverse.org/v1/images/"
-SHOW_ME = re.compile(r"\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60}?)(?=\s*(?:show me|show us|[.,!?]|$))", re.I)
+SHOW_ME = re.compile(r"\b(?:show me|show us|picture of|pull up|image of|gifs? of)\s+(?:a |an |the |some |me )?(.{2,60}?)(?=\s*(?:show me|show us|[.,!?]|$))", re.I)
 pic_lock = threading.Lock()
 pic_cache = {}
 
@@ -904,6 +911,16 @@ async def show_requested(s, query):
         return
     await tell_streamer({"notice": f"Looking for a picture of: {query}..."})
     pile_ready(s)
+    g = re.match(r"^(?:a\s+|an\s+)?gifs?\s+(?:of\s+)?(?:a |an |the |some )?(.+)", query, re.I)
+    if g:                                              # "show me a gif of X" / "gif of X"
+        if not KLIPY_KEY:
+            await tell_streamer({"notice": "GIFs aren't set up on the stage (no KLIPY key)."})
+            return
+        q = g.group(1).strip()
+        key = f"gif:{q.lower()}"
+        s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
+        s.pile_urgent.append(("gif", q.lower(), q, key, True))
+        return
     query = re.sub(r"\b(poster|picture|photo|image|pic)s?\b", "", query, flags=re.I).strip() or query
     found = [m for m in mentions(query) if m[0] == "name"] or [("thing", query.lower(), query)]
     for kind, label, search in found[:2]:
@@ -1023,6 +1040,106 @@ if not (STAGE / "mywords.txt").exists():
     except Exception:
         pass
 
+# Feelings and actions have no picture, so they get a GIF (only when a KLIPY key is set).
+KLIPY_KEY = str(CFG.get("klipy_key", "") or "").strip()
+GIF_WORDS = {}
+for _search, _forms in {
+    "laughing": "laugh laughs laughed laughing lol haha hahaha", "crying": "cry cries cried crying sobbing tears",
+    "dancing": "dance dances danced dancing", "screaming": "scream screams screamed screaming yelling",
+    "explosion": "explode explodes exploded exploding explosion boom", "running away": "ran running sprinting",
+    "fight": "fight fighting fought punched", "falling over": "fell falling tripped slipped",
+    "panic": "panic panicking panicked freaking", "angry": "angry furious raging pissed fuming",
+    "shocked": "shocked shook stunned gasp", "cringe": "cringe cringey cringy cringing", "facepalm": "facepalm",
+    "shrug": "shrug whatever", "confused": "confused confusing huh", "celebrate": "celebrate celebrating celebration",
+    "party": "party partying", "tired": "tired exhausted sleepy yawn", "sleeping": "sleep sleeping slept asleep",
+    "scared": "scared terrified frightened", "bored": "bored boring", "awkward": "awkward", "mind blown": "mindblown",
+    "hug": "hug hugs hugged hugging", "waving": "wave waving waved", "applause": "clap clapping applause",
+    "sad": "sad depressed miserable", "happy": "happy joy", "excited": "excited hyped pumped stoked",
+    "nervous": "nervous anxious sweating", "chaos": "chaos chaotic", "crazy": "crazy insane mental",
+    "eating": "eating ate munching", "thinking": "thinking pondering", "no": "nope", "yes": "yay yess",
+    "disgusted": "gross disgusting ew eww", "evil laugh": "muahaha", "sneaking": "sneak sneaking sneaky",
+    "rage quit": "ragequit", "mic drop": "micdrop", "awesome": "awesome epic", "wow": "wow whoa woah",
+}.items():
+    for _f in _forms.split():
+        GIF_WORDS[_f] = _search
+GIF_COOLDOWN = 20                # at most one automatic GIF this often (seconds); 'show me a gif' always works
+klipy_calls = []                 # times of recent KLIPY requests (testing keys: 100 an hour)
+
+
+def klipy_gifs(q):
+    """Up to 3 GIFs (as mp4 video) for a search, from KLIPY."""
+    klipy_calls[:] = [t for t in klipy_calls if now() - t < 3600]
+    if len(klipy_calls) >= 90:
+        raise TooMany("KLIPY hourly limit reached")
+    klipy_calls.append(now())
+    data, _ = http_get(f"https://api.klipy.com/api/v1/{urllib.parse.quote(KLIPY_KEY)}/gifs/search?" + urllib.parse.urlencode({
+        "q": q, "per_page": 8, "customer_id": "livechallenge-stage", "locale": HOME_COUNTRY or "us",
+        "content_filter": CFG.get("klipy_filter", "medium"), "format_filter": "mp4,gif"}))
+    body = json.loads(data)
+    d = body.get("data", {})
+    items = d.get("data", []) if isinstance(d, dict) else d if isinstance(d, list) else []
+
+    def urls(node, fmt, size=""):                   # every (size, url) for a format, wherever it sits
+        out = []
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == fmt and isinstance(v, dict) and v.get("url"):
+                    out.append((size, v["url"]))
+                elif k == fmt and isinstance(v, str) and v.startswith("http"):
+                    out.append((size, v))
+                else:
+                    out += urls(v, fmt, k if k in ("hd", "md", "sm", "xs") else size)
+        elif isinstance(node, list):
+            for v in node:
+                out += urls(v, fmt, size)
+        return out
+    rank = {"md": 0, "sm": 1, "hd": 2, "xs": 3, "": 4}
+    got = []
+    for it in items:
+        if BLOCKED_WORDS.search(str(it.get("title", "")) + " " + " ".join(map(str, it.get("tags", []) or []))):
+            continue
+        for fmt in ("mp4", "gif"):
+            cands = sorted(urls(it, fmt), key=lambda x: rank.get(x[0], 4))
+            vid = None
+            for _, u in cands[:2]:
+                try:
+                    b, _ = http_get(u, timeout=30, limit=15_000_000)
+                    if len(b) > 2000:
+                        vid = b
+                        break
+                except TooMany:
+                    raise
+                except Exception:
+                    pass
+            if vid and fmt == "gif":
+                vid = gif_to_mp4(vid)
+            if vid:
+                got.append({"bytes": vid, "ext": "mp4", "title": str(it.get("title", q))[:80], "creator": "KLIPY",
+                            "license": "GIFs by KLIPY", "source": "https://klipy.com"})
+                break
+        if len(got) >= 3:
+            break
+    return got
+
+
+def gif_to_mp4(gif):
+    tmp = LIBRARY / f"tmp_{secrets.token_hex(4)}"
+    try:
+        (tmp.with_suffix(".gif")).write_bytes(gif)
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(tmp.with_suffix(".gif")), "-movflags", "+faststart",
+                        "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-an", str(tmp.with_suffix(".mp4"))],
+                       timeout=60, check=True)
+        return tmp.with_suffix(".mp4").read_bytes()
+    except Exception:
+        return None
+    finally:
+        for ext in (".gif", ".mp4"):
+            try:
+                tmp.with_suffix(ext).unlink()
+            except Exception:
+                pass
+
+
 ADDRESS = re.compile(r"\b\d+[a-z]?\s+(?:[A-Za-z]+\s+){1,3}(?:street|st|road|rd|avenue|ave|court|ct|crescent|cres|"
                      r"drive|dr|place|pl|lane|ln|way|terrace|tce|parade|pde|close|grove|boulevard|blvd|highway|hwy|"
                      r"circuit|cct|square|walk)\b", re.I)
@@ -1083,6 +1200,11 @@ def mentions(text):
             nxt = toks[i + 1][0].lower() if i + 1 < len(toks) else ""
             out.append(("name", w, w + "|" + MEDIA_HINT.get(nxt, "-")))   # rare word: Wikipedia only, no map search
         i += 1
+    if KLIPY_KEY:
+        for t, _ in toks:
+            g = GIF_WORDS.get(t.lower())
+            if g:
+                out.append(("gif", g, g))
     seen, uniq = set(), []
     for m in out:
         k = (m[0], m[1].lower())
@@ -1248,7 +1370,7 @@ def lib_store(key, pics, kind):
     """Save pictures for a key into the library. pics: list of picture dicts (may be empty = nothing found)."""
     entries = []
     for k, p in enumerate(pics):
-        fname = f"{secrets.token_hex(6)}.jpg"
+        fname = f"{secrets.token_hex(6)}.{p.get('ext', 'jpg')}"
         (LIBRARY / fname).write_bytes(p["bytes"])
         entries.append({"file": fname, **{x: p.get(x, "") for x in ("title", "creator", "license", "source")}})
     with lib_lock:
@@ -1273,7 +1395,9 @@ def lib_lookup(kind, label, search):
         try:
             asked = search.startswith("?")                 # 'show me ...': also try a Wikipedia search
             search = search.lstrip("?")
-            if kind == "thing":
+            if kind == "gif":
+                pics = klipy_gifs(search)
+            elif kind == "thing":
                 p = wiki_picture(search, label) or (asked and wiki_picture(search, label, search=True)) \
                     or commons_picture(search) or openverse_picture(search)
                 pics = [p] if p else []
@@ -1320,6 +1444,10 @@ def pile_ready(s):
 async def on_mentions(s, text, big=False):
     pile_ready(s)
     for kind, label, search in mentions(text):
+        if kind == "gif":                               # GIFs are a treat, not a flood
+            if now() - getattr(s, "last_gif", 0) < GIF_COOLDOWN:
+                continue
+            s.last_gif = now()
         key = f"{kind}:{label.lower()}"
         s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
         if s.pile_queue.qsize() > 12:                  # talking faster than pictures arrive: drop the oldest
@@ -1363,7 +1491,8 @@ async def pile_one(s, kind, label, search, key, big):
         if fkey not in s.pile_files:
             d = s.dir / "pics"
             d.mkdir(exist_ok=True)
-            name = f"p{len(s.pile_files) + 1:05d}.jpg"
+            video = pic["file"].endswith(".mp4")
+            name = f"{'g' if video else 'p'}{len(s.pile_files) + 1:05d}.{'mp4' if video else 'jpg'}"
             try:
                 shutil.copyfile(LIBRARY / pic["file"], d / name)
             except Exception:
@@ -1376,7 +1505,7 @@ async def pile_one(s, kind, label, search, key, big):
             except Exception:
                 pass
         await tell_streamer({"pile": {"url": f"/pic/{s.id}/{s.pile_files[fkey]}", "label": label, "count": n,
-                                      "kind": entry["kind"], "big": big,
+                                      "kind": entry["kind"], "big": big, "video": s.pile_files[fkey].endswith(".mp4"),
                                       "credit": f"{pic.get('creator') or 'unknown'}, {pic.get('license') or 'see source'}"}})
 
 
@@ -1487,14 +1616,15 @@ async def mention(request: Request):
 
 @app.get("/pic/{sid}/{name}")
 async def pic(sid: str, name: str):
-    if not ID_RE.match(sid) or not re.match(r"^(\d{4}|cover_\d{2}|p\d{5})\.jpg$", name):
+    if not ID_RE.match(sid) or not re.match(r"^((\d{4}|cover_\d{2}|p\d{5})\.jpg|g\d{5}\.mp4)$", name):
         return Response(status_code=404)
     if not ((current and current.id == sid) or sid in past_ids()):
         return Response(status_code=404)
     path = SESSIONS / sid / "pics" / name
     if not path.exists():
         return Response(status_code=404)
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    return FileResponse(path, media_type="video/mp4" if name.endswith(".mp4") else "image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 def hour_text(s, hour):
