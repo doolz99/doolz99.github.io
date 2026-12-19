@@ -296,11 +296,57 @@ def finalize_blocking(s, force_delete=False, duration=None):
         if tr.exists():
             gh_put(meta["transcript"], tr.read_bytes(), f"LiveChallenge: transcript {s.id}")
         publish_past()
-        print(f"== Run {s.id} by {s.name} KEPT ({duration/3600:.1f} h).")
+        print(f"== Run {s.id} by {s.name} KEPT ({duration/3600:.1f} h). Making the MP4...")
+        threading.Thread(target=export_mp4, args=(s.id,), daemon=True).start()
     else:
         remove_dir(s.dir)
         why = "removed by admin" if force_delete else f"only {duration/3600:.2f} h"
         print(f"== Run {s.id} by {s.name} deleted ({why}).")
+
+
+export_lock = threading.Lock()
+
+
+def export_mp4(sid):
+    """Join a kept run's pieces into one MP4 (no re-encoding), check it, then delete the pieces."""
+    d = SESSIONS / sid
+    playlist, out, tmp = d / "index.m3u8", d / "run.mp4", d / "run.tmp.mp4"
+    if out.exists() or not playlist.exists():
+        return
+    with export_lock:                       # one export at a time
+        segs = sorted(d.glob("seg_*.ts"))
+        seg_bytes = sum(p.stat().st_size for p in segs)
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                            "-allowed_extensions", "ALL", "-i", str(playlist),
+                            "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp)],
+                           capture_output=True, creationflags=flags)
+        ok = r.returncode == 0 and tmp.exists() and tmp.stat().st_size > seg_bytes * 0.8
+        if not ok:
+            print(f"!! MP4 for {sid} failed - keeping the pieces. {r.stderr.decode('utf-8', 'replace')[-300:]}")
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+            return
+        tmp.replace(out)
+        for p in segs:
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        try:
+            playlist.unlink()
+        except Exception:
+            pass
+    items = load_past()
+    for m in items:
+        if m["id"] == sid:
+            m["mp4"] = True
+            m["mp4_gb"] = round(out.stat().st_size / 1e9, 2)
+    save_past(items)
+    publish_past()
+    print(f"== MP4 ready: {out}")
 
 
 async def end_session(force_delete=False, reason="ended"):
@@ -332,7 +378,12 @@ async def grace_watcher():
 
 
 def recover_unfinished():
-    """After a crash/restart: keep finished runs, delete unfinished ones."""
+    """After a crash/restart: keep finished runs, delete unfinished ones, finish interrupted MP4s."""
+    for m in load_past():
+        d = SESSIONS / m["id"]
+        if not m.get("mp4") and (d / "index.m3u8").exists():
+            (d / "run.tmp.mp4").unlink(missing_ok=True)
+            threading.Thread(target=export_mp4, args=(m["id"],), daemon=True).start()
     past_ids = {m["id"] for m in load_past()}
     for d in SESSIONS.iterdir():
         if not d.is_dir() or d.name in past_ids:
@@ -765,6 +816,19 @@ async def live_segment(name: str):
 
 def past_ids():
     return {m["id"] for m in load_past()}
+
+
+@app.get("/vod/{sid}.mp4")
+async def vod_mp4(sid: str, download: int = 0):
+    if not ID_RE.match(sid) or sid not in past_ids():
+        return Response(status_code=404)
+    path = SESSIONS / sid / "run.mp4"
+    if not path.exists():
+        return Response(status_code=404)
+    headers = {"Cache-Control": "public, max-age=86400"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="LiveChallenge-{sid}.mp4"'
+    return FileResponse(path, media_type="video/mp4", headers=headers)
 
 
 @app.get("/vod/{sid}/index.m3u8")

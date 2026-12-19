@@ -61,8 +61,16 @@
 
   // video (stored on the stage laptop - only plays while it's online)
   if (!src) { $("note").textContent = "The video server is offline right now. The transcript is still here."; return; }
-  const url = src.replace(/\/+$/, "") + `/vod/${encodeURIComponent(id)}/index.m3u8`;
+  const base = src.replace(/\/+$/, "");
   const video = $("video");
+  if (run.mp4) {
+    // One MP4 for the whole run.
+    video.src = `${base}/vod/${encodeURIComponent(id)}.mp4`;
+    video.onerror = () => { $("note").textContent = "The video server is offline right now. The transcript is still here."; };
+    $("note").innerHTML = `<a href="${base}/vod/${encodeURIComponent(id)}.mp4?download=1">download mp4</a>` + (run.mp4_gb ? ` (${run.mp4_gb} GB)` : "");
+    return;
+  }
+  const url = `${base}/vod/${encodeURIComponent(id)}/index.m3u8`;
   let shareOn = false;
   try { shareOn = !!(await (await fetch(src.replace(/\/+$/, "") + "/status", { cache: "no-store" })).json()).p2p; } catch (e) {}
   if (window.Hls && Hls.isSupported()) {
