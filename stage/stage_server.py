@@ -676,16 +676,21 @@ def find_whisper_python():
     return None
 
 
-def start_transcriber():
+caption_restarts = []           # times Whisper had to be restarted
+shutting_down = [False]
+
+
+def start_transcriber(model=None, device=None):
     global transcriber, captions_ok
+    model, device = model or CFG["whisper_model"], device or CFG["whisper_device"]
     py = find_whisper_python()
     if not py:
         print("Live captions: faster-whisper not found - streamers' browsers will do captions instead.")
         return
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    print(f"Live captions: loading Whisper {CFG['whisper_model']} (first time can take a minute)...")
+    print(f"Live captions: loading Whisper {model} on {device} (first time can take a minute)...")
     try:
-        transcriber = subprocess.Popen([py, str(STAGE / "transcriber.py"), CFG["whisper_model"], CFG["whisper_device"]],
+        transcriber = subprocess.Popen([py, str(STAGE / "transcriber.py"), model, device],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        creationflags=flags)
     except OSError as e:
@@ -713,7 +718,23 @@ def start_transcriber():
                 sure = msg.get("lp") is None or (msg.get("lp", 0) > -0.9 and msg.get("nsp", 0) < 0.6)
                 asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"], sure), MAIN_LOOP)
         captions_ok = False
-        print("!! Live captions stopped - streamers' browsers will take over.")
+        if shutting_down[0]:
+            return
+        # Whisper stopped (often: the graphics card ran out of memory when the AI loaded). Start it again.
+        caption_restarts.append(now())
+        recent = [t for t in caption_restarts if now() - t < 600]
+        if len(recent) <= 4:
+            use_model, use_device = model, device
+            if len(recent) >= 2 and device != "cpu":      # keeps crashing on the graphics card: use the processor
+                use_model, use_device = ("small.en" if model.startswith(("medium", "large")) else model), "cpu"
+                print("!! Live captions keep stopping on the graphics card - switching to the processor (small.en).")
+            print(f"!! Live captions stopped (exit code {p.poll()}) - restarting them...")
+            if MAIN_LOOP:
+                asyncio.run_coroutine_threadsafe(tell_streamer({"notice": "Captions restarting - a few seconds..."}), MAIN_LOOP)
+            time.sleep(3)
+            start_transcriber(use_model, use_device)
+            return
+        print("!! Live captions keep stopping - streamers' browsers will take over.")
         if MAIN_LOOP:
             asyncio.run_coroutine_threadsafe(tell_streamer({"captions": False}), MAIN_LOOP)
 
@@ -809,10 +830,10 @@ async def on_server_caption(text, sure=True):
     if TOPIC_ALONE.match(text):                       # "Topic." ... pause ... "Bob." arrives as the next phrase
         s.topic_pending = now()
         return
-    if now() - getattr(s, "topic_pending", 0) < 12:
+    if now() - getattr(s, "topic_pending", 0) < 10 and now() - getattr(s, "topic_at", 0) > 10:
         s.topic_pending = 0
-        first = re.split(r"[.!?]", text, 1)
-        if first[0].strip() and len(first[0].split()) <= 6:
+        first = re.sub(r"^\W*(?:(?:ok(?:ay)?|so|um+|uh+|right|alright|well)\W+)+", "", re.split(r"[.!?]", text, 1)[0]).strip()
+        if first and len(first.split()) <= 4 and not re.search(r"\b(is|was|are|it's|i|i'm)\b", first, re.I):
             text = "Topic, " + text
     topic, text = split_topic(text)
     if topic is not None:
@@ -1325,7 +1346,9 @@ def mentions(text):
     i = 0
     while i < len(toks):
         w, pos = toks[i]
-        if w[0].isupper() and re.sub(r"'s$", "", w.lower()) not in NOT_NAMES:
+        base = re.sub(r"(?:'(?:s|re|ll|ve|d|m|t)|n't)$", "", w.lower().replace("\u2019", "'"))
+        contraction = base != w.lower() and (not w.lower().endswith("'s") or base in VERY_COMMON)
+        if w[0].isupper() and base not in NOT_NAMES and not (contraction and base in COMMON):
             j = i
             while j + 1 < len(toks) and j - i < 3 and (toks[j + 1][0][0].isupper() or toks[j + 1][0][0].isdigit()) \
                     and toks[j + 1][0].lower() not in NOT_NAMES and not re.search(r"[.!?]\s*$", text[toks[j][1]:toks[j + 1][1]]):
@@ -1334,8 +1357,8 @@ def mentions(text):
             span = re.sub(r"'s$", "", span)
             sentence_start = i == 0 or re.search(r"[.!?]\s*$", text[:pos])
             # a lone capitalised word starting a sentence only counts if it isn't an everyday word
-            ok = (j > i or not sentence_start or (w.lower() not in COMMON and w.lower() not in WORDS)) \
-                and not (j == i and (w.lower() in VERY_COMMON or w.lower() in WORDS))   # 'Book' -> the thing, below
+            ok = (j > i or not sentence_start or (base not in COMMON and base not in WORDS)) \
+                and not (j == i and (base in VERY_COMMON or base in WORDS))   # 'Book' -> the thing, below
             if ok and len(span) > 2 and not BLOCKED_WORDS.search(span):
                 nxt = toks[j + 1][0].lower() if j + 1 < len(toks) else ""
                 out.append(("name", span, span + ("|" + MEDIA_HINT[nxt] if nxt in MEDIA_HINT else "")))
@@ -1349,7 +1372,7 @@ def mentions(text):
         hit = None
         for n in (3, 2, 1):
             if i + n <= len(toks) and not any(k in used for k in range(i, i + n)):
-                phrase = " ".join(t for t, _ in toks[i:i + n]).lower()
+                phrase = re.sub(r"'s$", "", " ".join(t for t, _ in toks[i:i + n]).lower())
                 if phrase in WORDS:
                     hit = (n, WORDS[phrase])
                     break
