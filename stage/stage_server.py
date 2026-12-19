@@ -7,7 +7,7 @@
 #   - when a run ends: kept forever if it lasted 24 hours, otherwise deleted
 #   - live transcript feed, admin kill switch / delete
 #   - starts a free Cloudflare tunnel and (with a GitHub token) publishes the current
-#     address, finished transcripts and the past-streams list to doolz99.github.io
+#     address, finished transcripts and the past-streams list to the site (rotted.org)
 #
 # Setup + running: see README.txt in this folder.
 
@@ -31,7 +31,7 @@ DEFAULT_CONFIG = {
     "port": 8790,
     "github_repo": "doolz99/doolz99.github.io",
     "github_branch": "main",
-    "site_url": "https://doolz99.github.io",
+    "site_url": "https://rotted.org",
     "target_hours": 24,
     "grace_seconds": 120,
     "min_free_gb": 15,
@@ -1161,7 +1161,7 @@ def http_get(url, timeout=20, limit=6_000_000):
     if wait > 0:
         raise TooMany(f"{host}: waiting {int(wait)}s more")
     req = urllib.request.Request(url, headers={
-        "User-Agent": "LiveChallenge/1.1 (https://doolz99.github.io/live.html; stream picture pile) python-urllib"})
+        "User-Agent": "LiveChallenge/1.1 (https://rotted.org/live.html; stream picture pile) python-urllib"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             HOST_BACKOFF.pop(host, None)

@@ -1,13 +1,13 @@
 # LiveChallenge stage installer (Windows).
 # Run on the laptop: press Win+R, paste this, press Enter:
-#   powershell -NoExit -ExecutionPolicy Bypass -c "irm https://doolz99.github.io/stage/install.txt | iex"
+#   powershell -NoExit -ExecutionPolicy Bypass -c "irm https://rotted.org/stage/install.txt | iex"
 # Safe to run again any time (it skips what's already done).
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Site = "https://doolz99.github.io"
+$Site = "https://rotted.org"
 $Repo = "doolz99/doolz99.github.io"
 $Dir  = "C:\LiveChallenge"
 
