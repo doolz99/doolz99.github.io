@@ -2465,6 +2465,27 @@ def viewers_event():
     return {"id": 0, "t": now(), "type": "viewers", "text": str(len(subscribers))}
 
 
+@app.get("/transcript")
+async def live_transcript():
+    """Everything said so far in the current run (for the watch page's pages)."""
+    s = current
+    if not s:
+        return []
+    try:
+        lines = (s.dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    out = []
+    for l in lines:
+        try:
+            e = json.loads(l)
+            if e.get("type") in ("caption", "question", "topic", "chapter", "marker"):
+                out.append({"t": e["t"], "type": e["type"], "text": e["text"]})
+        except Exception:
+            pass
+    return {"session_id": s.id, "started": s.started, "events": out}
+
+
 @app.get("/feed/events")
 async def feed_events(request: Request):
     try:

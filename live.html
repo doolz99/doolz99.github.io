@@ -4,6 +4,19 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LiveChallenge</title>
+<style>
+  #pages { margin: 18px auto 40px; max-width: 640px; text-align: left; font-family: "Times New Roman", Times, serif; }
+  .sheet { background: #fff; border: 1px solid #bbb; box-shadow: 3px 4px 0 rgba(0,0,0,.15); padding: 22px 34px 14px;
+           margin: 0 0 18px; font-size: 16px; line-height: 1.45; min-height: 300px; display: flex; flex-direction: column; }
+  .sheet .hd { display: flex; justify-content: space-between; font-size: 11px; color: #777; margin-bottom: 12px; }
+  .sheet .ft { margin-top: auto; padding-top: 10px; text-align: center; font-size: 11px; color: #777; }
+  .sheet h2 { font-weight: normal; font-size: 24px; margin: 4px 0 2px; }
+  .sheet .ct { color: #555; font-size: 13px; margin: 0 0 10px; }
+  .sheet h3 { font-size: 17px; margin: 12px 0 6px; }
+  .sheet p { margin: 0 0 8px; }
+  .sheet p.q { font-style: italic; }
+  .sheet p.mark { text-align: center; color: #666; font-size: 12px; letter-spacing: 1px; }
+</style>
 </head>
 <body style="text-align:center">
 <p><a href="./">home</a> | <a href="golive.html">go live</a> | <a href="past.html">past runs</a></p>
@@ -12,15 +25,15 @@
 <p id="overlay">connecting...</p>
 <div id="gate" style="display:none;width:854px;max-width:100%;aspect-ratio:16/9;margin:0 auto;border:1px solid #000;cursor:pointer;align-items:center;justify-content:center">click to watch</div>
 <video id="video" width="854" playsinline muted autoplay style="display:none;max-width:100%;margin:0 auto"></video>
-<p>Transcript:</p>
-<div id="feed"></div>
+<p id="pagesNote" style="color:#555">The pages so far are below - scroll down to read. <a href="#" id="toLatest">jump to the newest page</a></p>
+<div id="pages"></div>
 <span id="share" hidden></span><span id="p2p" hidden></span>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/p2p-media-loader-hlsjs@5.0.0/dist/p2p-media-loader-hlsjs.iife.min.js"></script>
 <script>
 (async () => {
   const $ = id => document.getElementById(id);
-  const video = $("video"), overlay = $("overlay"), feedEl = $("feed");
+  const video = $("video"), overlay = $("overlay");
 
   // Where the stage lives: ?src=... or live-config.json (kept up to date by the stage laptop)
   let src = new URLSearchParams(location.search).get("src");
@@ -124,32 +137,83 @@
     $("p2p").textContent = total && p2pOn ? `(peers: ${peers}, from peers: ${pct}%, shared: ${mb(p2pUp)} MB)` : "";
   }, 2000);
 
-  // ---------- live transcript
-  const tfmt = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const nearBottom = () => innerHeight + scrollY >= document.body.scrollHeight - 80;
+  // ---------- the pages, beneath the video (the same words as the page on the stream)
+  const pagesEl = $("pages"), WORDS_PER_SHEET = 230;
+  let sheets = [], seen = new Set(), runStart = 0, lastCaptionT = 0, chapterTitles = {};
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  function resetPages(start) { pagesEl.innerHTML = ""; sheets = []; seen = new Set(); runStart = start || 0; lastCaptionT = 0; chapterTitles = {}; }
+  function sheetFor(hour, forceNew) {
+    let sh = sheets[sheets.length - 1];
+    if (!sh || forceNew || sh.hour !== hour || sh.words >= WORDS_PER_SHEET) {
+      const el = document.createElement("div"); el.className = "sheet";
+      const n = sheets.length + 1;
+      el.innerHTML = `<div class="hd"><span>LiveChallenge · ${esc(status.name || "")}</span><span>Hour ${hour}</span></div>` +
+        `<div class="body"></div><div class="ft">${n}</div>`;
+      pagesEl.appendChild(el);
+      sh = { el, body: el.querySelector(".body"), hour, words: 0, lastP: null };
+      if (!sheets.length || sheets[sheets.length - 1].hour !== hour) {
+        sh.body.insertAdjacentHTML("beforeend", `<h2>Hour ${hour}</h2><p class="ct" data-hour="${hour}">${esc(chapterTitles[hour] || "")}</p>`);
+      }
+      sheets.push(sh);
+    }
+    return sh;
+  }
+  function addToPages(e) {
+    const key = e.t + "|" + e.type + "|" + e.text;
+    if (seen.has(key)) return; seen.add(key);
+    if (!runStart) runStart = e.t;
+    const hour = Math.min(24, Math.max(1, Math.floor((e.t - runStart) / 3600) + 1));
+    if (e.type === "chapter") {                       // "Hour 3: title" -> fill in that hour's subtitle
+      const m = String(e.text).match(/^\s*hour\s*(\d+)\s*[:-]\s*(.+)$/i);
+      if (m) { chapterTitles[+m[1]] = m[2]; pagesEl.querySelectorAll(`.ct[data-hour="${m[1]}"]`).forEach(x => x.textContent = m[2]); }
+      return;
+    }
+    if (e.type === "topic") {
+      if (e.text === "(end of topic)") return;
+      const sh = sheetFor(hour, (sheets[sheets.length - 1] || {}).words > WORDS_PER_SHEET - 40);
+      sh.body.insertAdjacentHTML("beforeend", `<h3>${esc(e.text)}</h3>`); sh.lastP = null; lastCaptionT = 0; return;
+    }
+    if (e.type === "marker") {
+      if (!/SILENCE/i.test(e.text)) return;
+      const sh = sheetFor(hour); sh.body.insertAdjacentHTML("beforeend", `<p class="mark">${esc(e.text)}</p>`); sh.lastP = null; lastCaptionT = 0; return;
+    }
+    if (e.type === "question") {
+      const sh = sheetFor(hour); sh.body.insertAdjacentHTML("beforeend", `<p class="q">Q: ${esc(e.text)}</p>`);
+      sh.words += e.text.split(/\s+/).length; sh.lastP = null; lastCaptionT = 0; return;
+    }
+    if (e.type !== "caption") return;
+    const sh = sheetFor(hour), w = e.text.trim().split(/\s+/).length;
+    if (sh.lastP && e.t - lastCaptionT < 20 && sh.lastP.textContent.length < 700) sh.lastP.textContent += " " + e.text.trim();
+    else { sh.lastP = document.createElement("p"); sh.lastP.textContent = e.text.trim(); sh.body.appendChild(sh.lastP); }
+    sh.words += w; lastCaptionT = e.t;
+  }
+  async function loadPages() {
+    try {
+      const d = await (await fetch(src + "/transcript", { cache: "no-store" })).json();
+      if (!d || !d.events) return;
+      resetPages(d.started);
+      d.events.forEach(addToPages);
+    } catch (e) {}
+  }
+  $("toLatest").onclick = ev => { ev.preventDefault(); const l = pagesEl.lastElementChild; if (l) l.scrollIntoView({ behavior: "smooth", block: "end" }); };
+
   function addEvent(e) {
     if (e.type === "viewers") { $("viewers").textContent = `(${e.text} watching)`; return; }
     if (e.type === "session") {
       try {
         const st = JSON.parse(e.text);
         if (st.state === "idle") { status = { state: "idle" }; currentSession = null; if (hls) { hls.destroy(); hls = null; } showStatus(); }
-        else { const fresh = st.session_id !== currentSession; status = st; if (fresh) { feedEl.innerHTML = ""; currentSession = st.session_id; startVideo(); } else checkShareChange(); showStatus(); }
+        else { const fresh = st.session_id !== currentSession; status = st; if (fresh) { resetPages(); currentSession = st.session_id; startVideo(); loadPages(); } else checkShareChange(); showStatus(); }
       } catch (err) {}
       return;
     }
-    const stick = nearBottom();
-    const div = document.createElement("div");
-    div.className = "ev " + e.type;
-    const label = { question: "Q: ", ghost: "(old line) ", status: "* ", chapter: "chapter: ", topic: "TOPIC: " }[e.type] || "";
-    div.textContent = (e.type === "marker" ? "" : tfmt(e.t) + " ") + label + e.text;
-    feedEl.appendChild(div);
-    while (feedEl.childElementCount > 600) feedEl.firstChild.remove();
-    if (stick) scrollTo(0, document.body.scrollHeight);
+    addToPages(e);
   }
   const es = new EventSource(src + "/feed/events");
   es.onmessage = m => { try { addEvent(JSON.parse(m.data)); } catch (e) {} };
 
   await pollStatus();
+  if (status.state !== "idle") loadPages();
   if (status.state !== "idle" && !hls) startVideo();
 })();
 </script>
