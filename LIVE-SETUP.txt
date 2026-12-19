@@ -1,4 +1,4 @@
-MINDSTREAM LIVE - SETUP
+LIVECHALLENGE - SETUP
 =======================
 
 How it fits together
@@ -31,7 +31,7 @@ ONE-TIME SETUP
    Stream:
      Service: Custom...
      Server:  rtmp://127.0.0.1/
-     Stream Key: mindstream
+     Stream Key: livechallenge
    Output -> Output Mode: Advanced
      Streaming tab:
        Encoder: NVIDIA NVENC H.264 (or AMD/Intel hardware encoder; x264 only if none)

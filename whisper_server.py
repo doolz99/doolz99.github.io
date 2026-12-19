@@ -41,7 +41,7 @@ SESSIONS = HERE / "sessions"          # transcripts + logs (ignored by git)
 SESSIONS.mkdir(exist_ok=True)
 
 HLS_UPSTREAM = "http://127.0.0.1:8888"  # MediaMTX HLS (local only)
-STREAM_NAME = "mindstream"              # OBS stream key
+STREAM_NAME = "livechallenge"              # OBS stream key
 SITE_LIVE_PAGE = "https://doolz99.github.io/live.html"
 
 # Only these paths may be reached from the internet (through the tunnel).

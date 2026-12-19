@@ -1,5 +1,5 @@
 # MediaMTX config for the silence-timer live stream.
-# OBS sends to rtmp://127.0.0.1/mindstream ; whisper_server.py relays it to viewers.
+# OBS sends to rtmp://127.0.0.1/livechallenge ; whisper_server.py relays it to viewers.
 # Everything listens on 127.0.0.1 only - nothing here is reachable from the internet directly.
 
 logLevel: info
@@ -20,4 +20,4 @@ hlsSegmentDuration: 2s
 hlsSegmentCount: 10
 
 paths:
-  mindstream: {}
+  livechallenge: {}
