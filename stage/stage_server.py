@@ -311,9 +311,32 @@ def finalize_blocking(s, force_delete=False, duration=None):
         print(f"== Run {s.id} by {s.name} KEPT ({duration/3600:.1f} h). Making the MP4...")
         threading.Thread(target=export_mp4, args=(s.id,), daemon=True).start()
     else:
-        remove_dir(s.dir)
         why = "removed by admin" if force_delete else f"only {duration/3600:.2f} h"
+        if not force_delete and duration >= HOUR:
+            keep_unfinished(s, duration)
+        remove_dir(s.dir)
         print(f"== Run {s.id} by {s.name} deleted ({why}).")
+
+
+UNFINISHED = DATA / "unfinished-runs"
+
+
+def keep_unfinished(s, duration):
+    """A run that stopped short of 24 hours: keep its hour MP4s and transcript (on this PC only, not published)."""
+    try:
+        for h in range(1, int(duration // HOUR) + 2):
+            export_hour(s.id, s.started, h)
+        dest = UNFINISHED / s.id
+        dest.mkdir(parents=True, exist_ok=True)
+        if (s.dir / "hours").exists():
+            for f in (s.dir / "hours").glob("hour_*.mp4"):
+                shutil.move(str(f), str(dest / f.name))
+        for name in ("transcript.jsonl", "pile.jsonl", "chapters.json", "meta.json"):
+            if (s.dir / name).exists():
+                shutil.copyfile(s.dir / name, dest / name)
+        print(f"== Unfinished run kept on this PC: {dest}")
+    except Exception as e:
+        print("!! couldn't keep the unfinished run's hours:", e)
 
 
 export_lock = threading.Lock()
@@ -327,6 +350,8 @@ def export_mp4(sid):
         return
     try:                                    # any hour not saved yet (the last one, or after a crash) - before the pieces go
         started = json.loads((d / "meta.json").read_text(encoding="utf-8"))["started"]
+        if isinstance(started, str):
+            started = datetime.fromisoformat(started).timestamp()
         segs = sorted(d.glob("seg_*.ts"))
         if segs:
             last = segs[-1].stat().st_mtime
@@ -1864,7 +1889,7 @@ def export_hour(sid, started, hour):
     Hour N holds the pieces that finished between N-1 and N hours after the start."""
     d = SESSIONS / sid
     lo, hi = started + (hour - 1) * HOUR, started + hour * HOUR
-    segs = [p for p in sorted(d.glob("seg_*.ts")) if lo < p.stat().st_mtime <= hi + 2]
+    segs = [p for p in sorted(d.glob("seg_*.ts")) if lo < p.stat().st_mtime <= hi]   # each piece in exactly one hour
     if not segs:
         return
     out_dir = d / "hours"
