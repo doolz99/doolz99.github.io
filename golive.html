@@ -442,7 +442,7 @@ async function ask(manual = false) {
       (topic ? `[Topic: ${topic}] ` : "") + transcript.slice(-12).map(l => l.text).join(" "), older, question);
   } else if (live) {
     try {
-      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 70000);
+      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 130000);
       const r = await fetch(SRC + "/ask", {
         method: "POST", signal: ctl.signal,
         headers: { "Content-Type": "application/json", "x-session-token": token },

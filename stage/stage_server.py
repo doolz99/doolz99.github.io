@@ -37,7 +37,8 @@ DEFAULT_CONFIG = {
     "min_free_gb": 15,
     "ollama_url": "http://127.0.0.1:11434",
     "ollama_model": "dolphin-mistral",   # smaller/faster options: "llama3.2:3b", "qwen2.5:3b"
-    "ai_timeout_seconds": 60,
+    "ai_timeout_seconds": 120,
+    "ai_keep_loaded": "0",         # how long the AI stays on the graphics card after a question ("0" = unload at once, frees it for captions)
     "whisper_python": "",          # Python that has faster-whisper (set by the installer)
     "whisper_model": "medium.en",  # smaller/faster: "small.en", "base.en"
     "whisper_device": "auto",      # auto | cpu | cuda
@@ -497,12 +498,16 @@ def start_ollama_if_needed():
     print("AI interviewer: not available - no AI questions until Ollama is running.")
 
 
+AI_KEEP = str(CFG.get("ai_keep_loaded", "0"))
+
+
 def warm_up_ai():
     """Load the model into memory when someone goes live, so the first question isn't slow."""
     if not ai_ok:
         return
     try:
-        ollama_call("/api/generate", {"model": AI_MODEL, "prompt": "", "keep_alive": "60m"}, timeout=120)
+        # load and unload straight away: the model file is then cached in memory, so each question loads fast
+        ollama_call("/api/generate", {"model": AI_MODEL, "prompt": "", "keep_alive": AI_KEEP}, timeout=120)
     except Exception:
         pass
 
@@ -592,9 +597,9 @@ def ask_ai(move, c, last_question, spicy=False, passed=""):
               + MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["open"])
               + "\nReply with exactly ONE short question (under 20 words). No preamble, no explanation, no quotes.")
     out = ollama_call("/api/generate", {
-        "model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": "60m",
+        "model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": AI_KEEP,
         "options": {"num_predict": 60, "temperature": 0.8},
-    }, timeout=CFG["ai_timeout_seconds"])
+    }, timeout=max(90, int(CFG["ai_timeout_seconds"])))
     resp = re.sub(r"(?s)<think>.*?(</think>|$)", "", out.get("response") or "")
     line = next((l.strip() for l in resp.splitlines() if l.strip()), "")
     line = re.sub(r"^(question|follow-?up question|q)\s*[:\-]\s*", "", line, flags=re.I)
@@ -1047,7 +1052,7 @@ def ai_short(prompt, max_tokens=16):
     if not ai_ok:
         return ""
     try:
-        out = ollama_call("/api/generate", {"model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": "60m",
+        out = ollama_call("/api/generate", {"model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": AI_KEEP,
                                             "options": {"num_predict": max_tokens, "temperature": 0.4}}, timeout=60)
         line = next((l.strip() for l in (out.get("response") or "").splitlines() if l.strip()), "")
         return line.strip("\"'`.* ").strip()[:60]
