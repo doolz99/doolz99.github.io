@@ -654,10 +654,16 @@ async def on_server_caption(text):
             return
     add_feed_event(s, "caption", text)
     await tell_streamer({"caption": text})
-    m = SHOW_ME.search(text)
-    if m:
-        asyncio.create_task(show_requested(s, m.group(1).strip(" .,!?")))
-    else:
+    asks = []
+    for m in SHOW_ME.finditer(text):                   # "show me X show me Y" -> X, Y (each just once)
+        q = re.split(r"\b(?:show me|show us|picture of|pull up|image of)\b|[.,!?]", m.group(1), flags=re.I)[0].strip()
+        q = re.sub(r"^(?:a|an|the|some|me)\s+", "", q, flags=re.I)
+        q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip() or q
+        if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
+            asks.append(q)
+    for q in asks[:2]:
+        asyncio.create_task(show_requested(s, q))
+    if not asks:
         await on_mentions(s, text)
 
 
@@ -691,7 +697,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # ---------------------------------------------------------------- pictures (Openverse) + hourly chapters
 
 OPENVERSE = "https://api.openverse.org/v1/images/"
-SHOW_ME = re.compile(r"\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60})", re.I)
+SHOW_ME = re.compile(r"\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60}?)(?=\s*(?:show me|show us|[.,!?]|$))", re.I)
 pic_lock = threading.Lock()
 pic_cache = {}
 
@@ -880,8 +886,10 @@ async def show_requested(s, query):
     await tell_streamer({"notice": f"Looking for a picture of: {query}..."})
     if not hasattr(s, "pile_counts"):
         await on_mentions(s, "")
+    query = re.sub(r"\b(poster|picture|photo|image|pic)s?\b", "", query, flags=re.I).strip() or query
     found = [m for m in mentions(query) if m[0] == "name"] or [("thing", query.lower(), query)]
     for kind, label, search in found[:2]:
+        search = "?" + search
         key = f"{kind}:{label.lower()}"
         s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
         await s.pile_queue.put((kind, label, search, key, True))
@@ -1088,12 +1096,19 @@ PERSONISH = re.compile(r"given name|surname|family name|disambiguation|first nam
                        r"feminine name|list of|topics referred to", re.I)
 
 
-def wiki_picture(title, label, allow_people_names=False):
-    """The main picture of the Wikipedia article for a title, or None."""
-    data, _ = http_get(WIKI_API + "?" + urllib.parse.urlencode({
-        "action": "query", "format": "json", "titles": title, "redirects": 1, "prop": "pageimages|pageprops|description",
-        "piprop": "name", "pilicense": "any" if FAIR_USE else "free", "ppprop": "disambiguation"}))
-    page = next(iter(json.loads(data).get("query", {}).get("pages", {}).values()), {})
+def wiki_picture(title, label, allow_people_names=False, search=False):
+    """The main picture of the Wikipedia article for a title (or, with search, the best search result), or None."""
+    q = {"action": "query", "format": "json", "redirects": 1, "prop": "pageimages|pageprops|description",
+         "piprop": "name", "pilicense": "any" if FAIR_USE else "free", "ppprop": "disambiguation"}
+    if search:
+        q.update({"generator": "search", "gsrsearch": title, "gsrlimit": 3, "gsrnamespace": 0})
+    else:
+        q["titles"] = title
+    data, _ = http_get(WIKI_API + "?" + urllib.parse.urlencode(q))
+    pages = sorted(json.loads(data).get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+    if search:                                         # best-ranked result that has a picture
+        pages = [p for p in pages if p.get("pageimage") and "disambiguation" not in (p.get("pageprops") or {})] or pages
+    page = pages[0] if pages else {}
     if "missing" in page or "disambiguation" in (page.get("pageprops") or {}):
         return None
     desc = page.get("description", "")
@@ -1229,7 +1244,7 @@ def lib_lookup(kind, label, search):
     key = f"{kind}:{label.lower()}"
     with lib_lock:
         hit = LIB.get(key)
-    if hit and (hit["pics"] or now() - hit.get("t", 0) < 7 * 86400):
+    if hit and (hit["pics"] or (not search.startswith("?") and now() - hit.get("t", 0) < 7 * 86400)):
         return hit if hit["pics"] else None
     with net_lock:
         with lib_lock:
@@ -1238,8 +1253,11 @@ def lib_lookup(kind, label, search):
             return hit
         pics, kind_found = [], kind
         try:
+            asked = search.startswith("?")                 # 'show me ...': also try a Wikipedia search
+            search = search.lstrip("?")
             if kind == "thing":
-                p = wiki_picture(search, label) or commons_picture(search) or openverse_picture(search)
+                p = wiki_picture(search, label) or (asked and wiki_picture(search, label, search=True)) \
+                    or commons_picture(search) or openverse_picture(search)
                 pics = [p] if p else []
             else:
                 search, _, hint = search.partition("|")
@@ -1258,7 +1276,8 @@ def lib_lookup(kind, label, search):
                         pics = [t] if t else []
                     kind_found = "place" if pics else kind
                 else:
-                    p = (wiki_picture(f"{search} ({hint})", label) if hint else None) or wiki_picture(search, label)
+                    p = (wiki_picture(f"{search} ({hint})", label) if hint else None) or wiki_picture(search, label) \
+                        or (asked and wiki_picture(f"{search} {hint}".strip(), label, search=True))
                     pics = [p] if p else []
         except TooMany:
             print(f"== pile: '{label}' skipped - picture sites asked to slow down")
