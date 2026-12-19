@@ -2222,7 +2222,25 @@ async def save_clip(request: Request):
     d.mkdir(exist_ok=True)
     name = f"{len(list(d.glob('*.wav'))) + 1:05d}.wav"
     (d / name).write_bytes(body)
-    return {"url": f"/clip/{s.id}/{name}"}
+    out = {"url": f"/clip/{s.id}/{name}"}
+    if request.query_params.get("name") and captions_ok:      # name it: Whisper on just this clip, carefully
+        jobs = STAGE / "jobs"
+        jobs.mkdir(exist_ok=True)
+        job = jobs / f"{s.id}_{name}"
+        job.write_bytes(body)
+        txt = job.with_suffix(".txt")
+        for _ in range(60):                                   # up to ~12 seconds
+            if txt.exists():
+                text = txt.read_text(encoding="utf-8").strip()
+                try:
+                    txt.unlink()
+                except Exception:
+                    pass
+                out["text"] = re.sub(r"[.!?,]+$", "", text).strip()
+                print(f"== topic heard as: {out['text']!r}")
+                break
+            await asyncio.sleep(0.2)
+    return out
 
 
 @app.get("/clip/{sid}/{name}")

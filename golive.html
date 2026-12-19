@@ -449,12 +449,19 @@ function tmWav(f) {                                   // 16-bit mono WAV at half
   for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, f[i * step])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
   return new Blob([buf], { type: "audio/wav" });
 }
-function tmClip(f) {                                   // {buffer for playing here, url once saved on the stage}
+function tmClip(f, nameFor) {                          // {buffer for playing here, url once saved on the stage}
   if (!f || f.length < pcmRate * 0.25) return null;
   const ab = audioCtx.createBuffer(1, f.length, pcmRate); ab.copyToChannel(f, 0);
   const c = { buffer: ab, url: "" };
-  if (live) fetch(SRC + "/clip", { method: "POST", headers: { "x-session-token": token }, body: tmWav(f) })
-    .then(r => r.json()).then(d => { c.url = d.url || ""; tmSave(); }).catch(() => {});
+  // with nameFor: the stage runs Whisper on just this clip - much more accurate than the live captions
+  if (live) fetch(SRC + "/clip" + (nameFor ? "?name=1" : ""), { method: "POST", headers: { "x-session-token": token }, body: tmWav(f) })
+    .then(r => r.json()).then(d => {
+      c.url = d.url || ""; tmSave();
+      if (nameFor && nameFor.clip === c) {
+        if (d.text && !nameFor.typed) { TM.pending = (TM.pending || []).filter(x => x !== nameFor); nameFor.label = d.text; nameFor.picN = 0; tmPicture(nameFor); tmSave(); }
+        else tmLabel(nameFor, true);                    // no answer: fall back to the live captions
+      }
+    }).catch(() => nameFor && tmLabel(nameFor, true));
   return c;
 }
 function tmPlay(clips) {                               // your own voice, one clip after another, to viewers too
@@ -478,17 +485,16 @@ function tmNewItem(kind) {                             // Space after saying som
   const start = TM.capStart, end = tmNow();
   TM.buf = []; TM.capStart = end; TM.spoke = false;
   if (!f) { warn("Didn't hear anything - say it, then press Space.", 2500); return null; }
-  const it = { id: ++TM.seq, label: "", clip: tmClip(f), pic: null, picUrl: "", picN: 0, start, end, state: "new",
+  const it = { id: ++TM.seq, label: "", clip: null, pic: null, picUrl: "", picN: 0, start, end, state: "new",
                time: 0, sessions: [], subs: [], last: null };
   TM.pending = (TM.pending || []).concat([it]);
-  setTimeout(() => tmLabel(it, true), 6000);
-  tmLabel(it, false);
+  it.clip = tmClip(f, it);
+  setTimeout(() => tmLabel(it, true), 15000);           // last resort if the stage never answers
   return it;
 }
-function tmLabel(it, final) {                         // what Whisper heard while you said it -> its name and picture
+function tmLabel(it, final) {                         // fallback: what the live captions heard while you said it
   if (it.label || !TM.pending.includes(it)) return;
-  const later = TM.caps.some(c => c.end > it.end + 0.8);
-  if (!final && !later) return;
+  if (!final) return;
   const mine = TM.caps.filter(c => !c.used && c.end > it.start - 0.3 && c.end <= it.end + 0.8);
   mine.forEach(c => c.used = true);                    // each caption names one item only
   const words = mine.map(c => c.text).join(" ").replace(/[.,!?]+$/g, "").trim();
@@ -589,6 +595,27 @@ function tmKey(e) {
   if (!TM.on || !live || onBreak) return;
   if (/INPUT|TEXTAREA|SELECT/.test((e.target || {}).tagName || "")) return;
   const k = e.key, listing = TM.phase === "topics" || TM.phase === "subs";
+  if (k === " " && TM.redo) {                         // re-said the name of an existing item
+    e.preventDefault();
+    const it = TM.redo; TM.redo = null;
+    const f = tmTrim(tmJoin(TM.buf)); TM.buf = []; TM.capStart = tmNow(); TM.spoke = false;
+    if (!f) { warn("Didn't hear it - press E and try again.", 2500); return; }
+    it.label = ""; it.typed = false; it.pic = null; it.picUrl = ""; it.picN = 0;
+    TM.pending = (TM.pending || []).concat([it]); it.clip = tmClip(f, it);
+    return;
+  }
+  if ((k === "e" || k === "E") && !TM.adding) {        // say this one's name again (replaces it, doesn't add one)
+    const it = listing ? TM.items[TM.items.length - 1] : TM.sub;
+    if (it) { TM.redo = it; TM.buf = []; TM.capStart = tmNow(); TM.spoke = false; }
+    return;
+  }
+  if (k === "Tab") {                                   // type the name instead
+    e.preventDefault();
+    const it = TM.redo || (listing ? TM.items[TM.items.length - 1] : TM.sub);
+    if (it) tmTypeName(it);
+    return;
+  }
+  if (k === "Escape" && TM.redo) { TM.redo = null; return; }
   if (k === " ") {
     e.preventDefault();
     if (listing) { const it = tmNewItem(); if (it) tmAdd(it); }
@@ -611,6 +638,23 @@ function tmKey(e) {
   } else if ((k === "n" || k === "N") && TM.phase === "talk" && !TM.adding) {   // a new subtopic, said now
     TM.adding = true; TM.buf = []; TM.capStart = tmNow();
   }
+}
+function tmTypeName(it) {
+  let box = $("tmType");
+  if (!box) {
+    box = document.createElement("input"); box.id = "tmType"; box.placeholder = "type the name, Enter to keep, Esc to cancel";
+    box.style.cssText = "position:fixed;left:50%;top:30%;transform:translateX(-50%);font:22px 'Times New Roman',serif;padding:8px 12px;width:420px;z-index:50;border:2px solid #000";
+    document.body.appendChild(box);
+  }
+  box.value = it.label && !it.label.startsWith("#") ? it.label : ""; box.style.display = "block"; box.focus(); box.select();
+  box.onkeydown = ev => {
+    if (ev.key === "Enter") {
+      const v = box.value.trim();
+      if (v) { it.label = v; it.typed = true; TM.pending = (TM.pending || []).filter(x => x !== it); it.picN = 0; tmPicture(it); tmSave(); }
+      box.style.display = "none"; box.blur(); TM.redo = null; ev.preventDefault();
+    } else if (ev.key === "Escape") { box.style.display = "none"; box.blur(); }
+    ev.stopPropagation();
+  };
 }
 window.addEventListener("keydown", tmKey);
 window.addEventListener("keyup", e => { if (TM.on && live && (e.key === " " || e.key === "Enter")) e.preventDefault(); });
@@ -657,13 +701,14 @@ function drawTopicsMode(t) {
     if (TM.sub) hudText(`${mins} min on this`, 112 + 70, 330, 13, "center", "#ddd");
     if (TM.adding) hudText("NEW SUBTOPIC: say it, then press Space", PAGE.x / 2, 128, 22, "center", "#ffd400");
   }
+  if (TM.redo) hudText(`SAY "${(TM.redo.label || "it").slice(0, 30)}" AGAIN, then Space (Tab to type it, Esc to cancel)`, PAGE.x / 2, 128 + 30, 18, "center", "#ffd400");
   if (TM.flash && TM.flash.it.pic) {                   // a new picture shows big for a moment, then joins the cards
     const age = performance.now() - TM.flash.at;
     if (age < 1400) { const s = 300; tmCard(TM.flash.it, (PAGE.x - s) / 2, (H - s) / 2 - 40, s, Math.min(1, (1400 - age) / 300), true); }
     else TM.flash = null;
   }
-  const keys = TM.phase === "talk" ? (TM.adding ? "Space: add it" : "Space: done · Shift+Space: again later · S: skip · T: other topic · N: new subtopic · R: other picture")
-    : "Space: after each one · Enter: done listing · Backspace: undo · R: other picture";
+  const keys = TM.phase === "talk" ? (TM.adding ? "Space: add it" : "Space: done · Shift+Space: again later · S: skip · T: other topic · N: new subtopic · R: other picture · E: say the name again · Tab: type it")
+    : "Space: after each one · Enter: done listing · Backspace: undo · R: other picture · E: say the last one again · Tab: type it";
   hudText(keys, 18, H - 34, 12, "left", "#ddd");
 }
 

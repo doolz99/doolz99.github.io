@@ -138,8 +138,45 @@ def main():
     use_vad = True
     context = ""                      # the last few sentences, so names and topics carry over
     stats = []
+    jobs = Path(__file__).resolve().parent / "jobs"
+
+    def name_jobs():
+        """Short clips the stage wants named exactly (a topic said on its own): transcribed carefully, first."""
+        if not jobs.exists():
+            return
+        for wav in sorted(jobs.glob("*.wav")):
+            out = wav.with_suffix(".txt")
+            try:
+                import wave
+                with wave.open(str(wav), "rb") as w:
+                    rate, raw = w.getframerate(), w.readframes(w.getnframes())
+                a = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if rate != RATE:
+                    a = np.interp(np.arange(0, len(a), rate / RATE), np.arange(len(a)), a).astype(np.float32)
+                a = np.concatenate([np.zeros(RATE // 4, np.float32), a, np.zeros(RATE // 4, np.float32)])
+                o = dict(language="en", beam_size=5, condition_on_previous_text=False, without_timestamps=True,
+                         initial_prompt="A short topic name, said on its own.")
+                hw = hotwords()
+                if hw and hotwords_ok[0]:
+                    o["hotwords"] = hw
+                text = " ".join(x.text.strip() for x in model.transcribe(a, **o)[0]).strip()
+            except Exception as e:
+                text = ""
+                print("naming error:", e, file=sys.stderr)
+            tmp = out.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(out)
+            try:
+                wav.unlink()
+            except Exception:
+                pass
+
     while True:
-        audio = phrases.get()
+        name_jobs()
+        try:
+            audio = phrases.get(timeout=0.2)
+        except queue.Empty:
+            continue
         # behind? join whatever else is waiting into one go (cheaper than one by one) instead of skipping it
         extra = []
         while not phrases.empty() and len(audio) + sum(len(a) for a in extra) < RATE * 25:
