@@ -3,81 +3,41 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LiveChallenge — go live</title>
-<style>
-  * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: system-ui, sans-serif; }
-  #setup { max-width: 640px; margin: 0 auto; padding: 28px 20px 60px; line-height: 1.5; }
-  #setup h1 { font-size: 22px; margin: 0 0 6px; }
-  #setup .rules { background: #111; border: 1px solid #333; padding: 14px 18px; margin: 16px 0; font-size: 15px; }
-  #setup .rules li { margin: 4px 0; }
-  #setup label { display: block; margin: 10px 0; }
-  #setup input[type=text] { background: #111; color: #fff; border: 1px solid #444; padding: 8px 10px; font-size: 16px; width: 260px; }
-  button { background: #333; color: #fff; border: none; padding: 10px 16px; font-size: 15px; cursor: pointer; border-radius: 4px; }
-  button:hover:not(:disabled) { background: #555; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.red { background: #9b1111; }
-  #msg { margin-top: 14px; color: #f88; min-height: 1.4em; }
-  details { margin-top: 18px; color: #aaa; font-size: 14px; }
-  details input { background: #111; color: #fff; border: 1px solid #444; padding: 4px 6px; }
-  #studio { display: none; position: fixed; inset: 0; }
-  #view { position: absolute; inset: 0 0 56px 0; width: 100%; height: calc(100% - 56px); object-fit: contain; background: #000; }
-  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: #0d0d0d; border-top: 1px solid #222; font-size: 14px; }
-  #bar .sp { flex: 1; }
-  #state { color: #aaa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #warn { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(120,0,0,.85); padding: 6px 12px; font-size: 13px; display: none; border-radius: 4px; }
-  video#cam { display: none; }
-</style>
+<title>LiveChallenge - go live</title>
 </head>
 <body>
-
 <div id="setup">
-  <h1>LiveChallenge — go live</h1>
-  <div>Stream yourself for 24 hours straight, thinking out loud, while an AI interviewer asks you questions. One person at a time.</div>
-  <div id="stageInfo" style="margin-top:10px;color:#aaa">Checking the stage…</div>
-
-  <div class="rules">
-    <b>Before you start</b>
-    <ul>
-      <li>You must be <b>18 or older</b>.</li>
-      <li>Your camera, voice and words are <b>public and recorded</b>. A run is only kept (forever, publicly) if it reaches <b>24 hours</b>; shorter runs are deleted.</li>
-      <li>If your connection drops you have <b>2 minutes</b> to come back before the run ends.</li>
-      <li>No nudity or sexual content, nothing illegal, no hate or harassment, and don't show other people without their permission.</li>
-      <li>The site owner can end any stream at any time, and viewers can report streams.</li>
-      <li>Use <b>Break</b> whenever you need food, water or the toilet — the run keeps going. Look after yourself; you can stop any time.</li>
-      <li>If you're struggling, stop and talk to someone. In Australia: Lifeline <b>13 11 14</b>.</li>
-    </ul>
-  </div>
-
-  <label>Name shown on stream: <input type="text" id="name" maxlength="32" placeholder="your name"></label>
-  <label><input type="checkbox" id="agree"> I'm 18+ and I agree to the rules above.</label>
-  <button id="startBtn" disabled>Set up camera</button>
-  <div id="msg"></div>
-
-  <details>
-    <summary>Advanced</summary>
-    <p>The interviewer's questions are written by the AI on the stage.
-      To use your own Ollama on this computer instead:<br>
-      URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26">
-      model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
-    <p>Leave blank to use the stage's AI.</p>
-  </details>
+<p><a href="./">home</a> | <a href="live.html">watch</a></p>
+<p>LiveChallenge: stream yourself for 24 hours straight, thinking out loud, while an AI interviewer asks you questions. One person at a time.</p>
+<p id="stageInfo">Checking the stage...</p>
+<p>Before you start:</p>
+<ul>
+<li>You must be 18 or older.</li>
+<li>Your camera, voice and words are public and recorded. A run is only kept (forever, publicly) if it reaches 24 hours; shorter runs are deleted.</li>
+<li>If your connection drops you have 2 minutes to come back before the run ends.</li>
+<li>No nudity or sexual content, nothing illegal, no hate or harassment, and don't show other people without their permission.</li>
+<li>The site owner can end any stream at any time, and viewers can report streams.</li>
+<li>Use Break whenever you need food, water or the toilet. The run keeps going. You can stop any time.</li>
+<li>If you're struggling, stop and talk to someone. In Australia: Lifeline 13 11 14.</li>
+</ul>
+<p>Name shown on stream: <input type="text" id="name" maxlength="32"></p>
+<p><label><input type="checkbox" id="agree"> I'm 18+ and I agree to the rules above.</label></p>
+<p><button id="startBtn" disabled>Set up camera</button></p>
+<p id="msg"></p>
+<details>
+<summary>Advanced</summary>
+<p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
+URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
+<p>Leave blank to use the stage's AI.</p>
+</details>
 </div>
-
-<div id="studio">
-  <canvas id="view" width="854" height="480"></canvas>
-  <div id="warn"></div>
-  <div id="bar">
-    <button id="goBtn" class="red" disabled>Go live</button>
-    <button id="breakBtn" disabled>Break</button>
-    <button id="askBtn">Ask now</button>
-    <span id="state">Loading…</span>
-    <span class="sp"></span>
-    <button id="stopBtn" disabled>End run</button>
-  </div>
+<div id="studio" style="display:none">
+<canvas id="view" width="854" height="480"></canvas>
+<p><button id="goBtn" disabled>Go live</button> <button id="breakBtn" disabled>Break</button> <button id="askBtn">Ask now</button> <button id="stopBtn" disabled>End run</button></p>
+<p id="state">Loading...</p>
+<p id="warn" style="display:none"></p>
 </div>
-<video id="cam" autoplay playsinline muted></video>
-
+<video id="cam" autoplay playsinline muted style="display:none"></video>
 <script src="questions.js"></script>
 <script>
 (() => {
@@ -120,7 +80,7 @@ async function initSetup() {
     TARGET = st.target || TARGET;
     stageAI = !!st.ai;
     if (st.state !== "idle") {
-      $("stageInfo").innerHTML = `<b>${esc(st.name)}</b> is live right now (hour ${Math.floor(st.elapsed / 3600)}). Only one person at a time — <a href="live.html" style="color:#9cf">watch</a>.`;
+      $("stageInfo").innerHTML = `<b>${esc(st.name)}</b> is live right now (hour ${Math.floor(st.elapsed / 3600)}). Only one person at a time — <a href="live.html">watch</a>.`;
     } else {
       $("stageInfo").textContent = "The stage is free.";
     }
@@ -572,6 +532,7 @@ $("startBtn").onclick = async () => {
   try { await startCamera(); }
   catch (e) { $("msg").textContent = "Camera/mic blocked: " + e.message; return; }
   $("setup").style.display = "none"; $("studio").style.display = "block";
+  canvas.style.maxWidth = "100%";
   startDrawing(); startWhisper(); scheduleGhost();
   if (!pickMime()) { setState("This browser can't stream. Use Chrome, Edge or Firefox on a computer."); return; }
   $("goBtn").disabled = false;
