@@ -215,7 +215,7 @@ class Session:
                 "-hls_flags", "independent_segments+append_list",
                 "-hls_segment_filename", "seg_%06d.ts", "index.m3u8",
                 # second output: the audio as raw 16 kHz mono for live captions
-                "-map", "0:a?", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+                "-map", "0:a?", "-af", "pan=mono|c0=c0", "-ar", "16000", "-f", "s16le", "pipe:1"]
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         self.ffmpeg = subprocess.Popen(args, cwd=str(self.dir), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -696,37 +696,88 @@ def http_get(url, timeout=20, limit=6_000_000):
         return r.read(limit), r.headers.get("Content-Type", "")
 
 
+BLOCKED_WORDS = re.compile(r"\b(nude|naked|nsfw|porn\w*|sex\w*|xxx|genital\w*|penis|vagina|breasts?|boobs?|"
+                           r"gore|corpse|dead body|beheading|suicide|self.?harm|swastika|nazi)\b", re.I)
+COMMONS = "https://commons.wikimedia.org/w/api.php"
+
+
+def strip_html(t):
+    return re.sub(r"<[^>]+>", "", str(t or "")).strip()
+
+
 def find_picture(query):
-    """Search Openverse (openly licensed images, mature content filtered out). Returns a result dict or None."""
+    """Find an openly licensed picture: Openverse first (adult content filtered), then Wikimedia Commons.
+    Returns a result dict or None, and says what happened in the stage window."""
     q = re.sub(r"[^\w\s'-]", " ", query).strip()[:80]
     if not q:
+        return None
+    if BLOCKED_WORDS.search(q):
+        print(f"== picture: '{q}' blocked")
         return None
     if q.lower() in pic_cache:
         return pic_cache[q.lower()]
     with pic_lock:
-        try:
-            data, _ = http_get(OPENVERSE + "?" + urllib.parse.urlencode({"q": q, "page_size": 8, "mature": "false"}))
-            results = json.loads(data).get("results", [])
-        except Exception as e:
-            print(f"!! picture search failed ({q}): {e}")
-            return None
+        res = openverse_picture(q) or commons_picture(q)
+    print(f"== picture: '{q}' -> " + (f"found ({res['creator']}, {res['license']})" if res else "nothing found"))
+    if res:
+        pic_cache[q.lower()] = res
+    return res
+
+
+def download_image(url):
+    try:
+        img, ctype = http_get(url)
+        if len(img) > 2000 and ("image" in ctype or url.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp"))):
+            return img
+    except Exception:
+        pass
+    return None
+
+
+def commons_picture(q):
+    try:
+        data, _ = http_get(COMMONS + "?" + urllib.parse.urlencode({
+            "action": "query", "format": "json", "generator": "search", "gsrsearch": f"{q} filetype:bitmap",
+            "gsrnamespace": 6, "gsrlimit": 8, "prop": "imageinfo", "iiprop": "url|extmetadata|mime", "iiurlwidth": 900}))
+        pages = sorted(json.loads(data).get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
+    except Exception as e:
+        print(f"!! Wikimedia Commons search failed ({q}): {e}")
+        return None
+    for p in pages:
+        ii = (p.get("imageinfo") or [{}])[0]
+        if ii.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
+            continue
+        meta = ii.get("extmetadata") or {}
+        if BLOCKED_WORDS.search(p.get("title", "")):
+            continue
+        img = download_image(ii.get("thumburl") or ii.get("url") or "")
+        if img:
+            return {"bytes": img, "query": q, "title": strip_html(p.get("title", ""))[:80],
+                    "creator": strip_html((meta.get("Artist") or {}).get("value", "unknown"))[:60] or "unknown",
+                    "license": strip_html((meta.get("LicenseShortName") or {}).get("value", "see source"))[:30],
+                    "source": ii.get("descriptionurl", "")}
+    return None
+
+
+def openverse_picture(q):
+    try:
+        data, _ = http_get(OPENVERSE + "?" + urllib.parse.urlencode({"q": q, "page_size": 8, "mature": "false"}))
+        results = json.loads(data).get("results", [])
+    except Exception as e:
+        print(f"!! Openverse search failed ({q}): {e} - trying Wikimedia Commons")
+        return None
     for r in results:
         if r.get("mature") or str(r.get("filetype") or "jpg").lower() not in ("jpg", "jpeg", "png", "webp"):
             continue
+        if BLOCKED_WORDS.search(r.get("title") or ""):
+            continue
         for url in (r.get("url"), r.get("thumbnail")):
-            if not url:
-                continue
-            try:
-                img, ctype = http_get(url)
-                if len(img) > 2000 and ("image" in ctype or url.endswith((".jpg", ".jpeg", ".png", ".webp"))):
-                    res = {"bytes": img, "query": q, "title": (r.get("title") or "")[:80],
-                           "creator": (r.get("creator") or "unknown")[:60],
-                           "license": f"CC {str(r.get('license', '')).upper()} {r.get('license_version') or ''}".strip(),
-                           "source": r.get("foreign_landing_url") or ""}
-                    pic_cache[q.lower()] = res
-                    return res
-            except Exception:
-                continue
+            img = download_image(url) if url else None
+            if img:
+                return {"bytes": img, "query": q, "title": (r.get("title") or "")[:80],
+                        "creator": (r.get("creator") or "unknown")[:60],
+                        "license": f"CC {str(r.get('license', '')).upper()} {r.get('license_version') or ''}".strip(),
+                        "source": r.get("foreign_landing_url") or ""}
     return None
 
 
@@ -784,7 +835,11 @@ async def illustrate(request: Request):
 
 
 async def show_requested(s, query):
+    print(f"== 'show me' heard: {query}")
+    await tell_streamer({"notice": f"Looking for a picture of: {query}..."})
     pic = await run_in_threadpool(find_picture, query)
+    if not pic:
+        await tell_streamer({"notice": f"No picture found for: {query}"})
     if pic and current is s:
         info = save_picture(s, pic, f"{run_pics(s.id) + 1:04d}.jpg")
         add_feed_event(s, "image", f"[image: {info['query']}] {info['creator']}, {info['license']}")

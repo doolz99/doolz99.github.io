@@ -100,8 +100,11 @@ async function startCamera() {
   const mic = audioCtx.createMediaStreamSource(stream);
   analyser = audioCtx.createAnalyser(); analyser.fftSize = 512; mic.connect(analyser);
   recDest = audioCtx.createMediaStreamDestination();
-  micGain = audioCtx.createGain(); mic.connect(micGain); micGain.connect(recDest);
-  sfxOut = audioCtx.createGain(); sfxOut.connect(audioCtx.destination); sfxOut.connect(recDest);  // ticks/alarm go on stream too
+  // Stereo to the stage: left = the streamer's mic only, right = ticks, alarm and interviewer voice.
+  // Viewers hear both mixed; the caption engine listens to the left channel only.
+  const merger = audioCtx.createChannelMerger(2); merger.connect(recDest);
+  micGain = audioCtx.createGain(); mic.connect(micGain); micGain.connect(merger, 0, 0);
+  sfxOut = audioCtx.createGain(); sfxOut.connect(audioCtx.destination); sfxOut.connect(merger, 0, 1);
   const proc = audioCtx.createScriptProcessor(4096, 1, 1);
   proc.onaudioprocess = e => {
     pcm.push(new Float32Array(e.inputBuffer.getChannelData(0)));
@@ -125,7 +128,21 @@ function tone(freq, dur, vol, at = 0) {
   o.connect(g); g.connect(sfxOut);
   const t = audioCtx.currentTime + at; o.start(t); o.stop(t + dur);
 }
-const playTick = () => tone(880, 0.04, 0.12);
+// A clock tick: a short, sharp click, alternating "tick" and "tock".
+let tickNoise = null, tickTock = false;
+function playTick() {
+  if (!tickNoise) {
+    const len = Math.floor(audioCtx.sampleRate * 0.03);
+    tickNoise = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = tickNoise.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 8);
+  }
+  const src = audioCtx.createBufferSource(); src.buffer = tickNoise;
+  const bp = audioCtx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = tickTock ? 2600 : 1800; bp.Q.value = 5;
+  const g = audioCtx.createGain(); g.gain.value = 1.6;
+  src.connect(bp); bp.connect(g); g.connect(sfxOut); src.start();
+  tickTock = !tickTock;
+}
 const playAlarm = () => [1200, 900, 700, 500, 350, 200].forEach((f, i) => tone(f, 0.3, 0.35, i * 0.35));
 
 // The interviewer's voice. Made on the stage laptop and played into the stream, so viewers
@@ -235,8 +252,14 @@ function onWindowText(text) {
     transcript.push({ t: Date.now() / 1000, text: add });
     countWords(add); addToPage("p", add);
     const sm = add.match(/\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60})/i);
-    if (sm && live) fetch(SRC + "/illustrate", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
-      body: JSON.stringify({ kind: "request", text: sm[1].replace(/[.,!?]+$/, "") }) }).then(r => r.json()).then(d => { if (d.url) onImage(d); }).catch(() => {});
+    if (sm && live) {
+      const want = sm[1].replace(/[.,!?]+$/, "");
+      warn(`Looking for a picture of: ${want}...`, 5000);
+      fetch(SRC + "/illustrate", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+        body: JSON.stringify({ kind: "request", text: want }) }).then(r => r.json())
+        .then(d => { if (d.url) onImage(d); else warn(`No picture found for: ${want}`, 5000); })
+        .catch(() => warn("Picture search failed.", 5000));
+    }
     wordsSinceQuestion += add.split(/\s+/).length;
     if (FILLER.some(f => (" " + add.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
     pushFeed("caption", add);
@@ -606,7 +629,7 @@ function frame() {
   if (!onBreak) {
     if (elapsed >= SILENCE_LIMIT && !alarmPlayed) { alarmPlayed = true; playAlarm(); pushFeed("marker", "— 60 SECONDS OF SILENCE —"); }
     if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
-      const iv = Math.max(0.15, 1.2 - ratio);
+      const iv = Math.max(0.25, 1.0 - ratio * 0.75);       // once a second, speeding up as the silence grows
       if (nowS - lastTick > iv) { playTick(); lastTick = nowS; }
     }
   }
@@ -668,6 +691,7 @@ function connect(resume) {
       if (m.caption) onServerCaption(m.caption);
       if (m.chapter) onChapter(m.chapter);
       if (m.image) onImage(m.image);
+      if (m.notice) warn(m.notice, 5000);
       if (m.captions === false && !whisper) { setState("Captions moved to this computer."); startWhisper(); }
     };
     ws.onerror = () => { if (!settled) { settled = true; resolve({ ok: false, error: "Can't reach the stage." }); } };

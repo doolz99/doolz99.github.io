@@ -35,7 +35,7 @@ from faster_whisper import WhisperModel
 
 RATE = 16000
 BLOCK = RATE // 10            # 0.1 s
-PAUSE_BLOCKS = 7              # 0.7 s of quiet ends a phrase
+PAUSE_BLOCKS = 8              # 0.8 s of quiet ends a phrase
 MIN_SPEECH_BLOCKS = 3         # ignore blips shorter than 0.3 s
 MAX_BLOCKS = 150              # cut very long phrases at 15 s
 PREROLL_BLOCKS = 3            # keep 0.3 s before speech starts
@@ -124,18 +124,40 @@ def main():
 
     threading.Thread(target=segmenter, daemon=True).start()
 
+    beam = 5 if used == "graphics card" else 2
+    use_vad = True
+    context = ""                      # the last few sentences, so names and topics carry over
+    stats = []
     while True:
         audio = phrases.get()
         t0 = time.time()
+        opts = dict(language="en", beam_size=beam, condition_on_previous_text=False, without_timestamps=True,
+                    initial_prompt=context[-300:] or None)
         try:
-            segs, _ = model.transcribe(audio, language="en", beam_size=2, vad_filter=False,
-                                       condition_on_previous_text=False, without_timestamps=True)
+            try:
+                segs, _ = model.transcribe(audio, vad_filter=use_vad,
+                                           vad_parameters={"min_silence_duration_ms": 500} if use_vad else None, **opts)
+                segs = list(segs)
+            except Exception as e:
+                if not use_vad:
+                    raise
+                use_vad = False       # voice-activity filter unavailable on this PC - carry on without it
+                print(f"(speech trimming unavailable: {str(e)[:80]})", file=sys.stderr)
+                segs = list(model.transcribe(audio, **opts)[0])
             text = " ".join(s.text.strip() for s in segs).strip()
         except Exception as e:
             print("transcribe error:", e, file=sys.stderr)
             continue
+        took = time.time() - t0
+        stats.append(took / max(0.1, len(audio) / RATE))
+        if len(stats) == 20:
+            avg = sum(stats) / len(stats)
+            verdict = "keeping up" if avg < 0.6 else "only just keeping up" if avg < 1 else "FALLING BEHIND - use small.en"
+            print(f"captions: {used}, {avg:.2f}s of work per second of speech ({verdict})", file=sys.stderr)
+            stats = []
         if text:
-            say({"text": text, "secs": round(len(audio) / RATE, 1), "took": round(time.time() - t0, 1)})
+            context = (context + " " + text)[-600:]
+            say({"text": text, "secs": round(len(audio) / RATE, 1), "took": round(took, 1)})
 
 
 if __name__ == "__main__":
