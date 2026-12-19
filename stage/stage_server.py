@@ -430,6 +430,60 @@ def ask_ai(move, recent, older, last_question):
     return line[:240]
 
 
+# ---------------------------------------------------------------- interviewer voice (Windows voices)
+
+TTS_PS = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$v = $s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo } | Where-Object { $_.Gender -eq 'Male' -and $_.Culture.Name -like 'en*' } | Select-Object -First 1
+if ($v) { $s.SelectVoice($v.Name) }
+$s.Rate = -2
+$s.SetOutputToWaveFile($env:LC_TTS_OUT)
+$s.Speak($env:LC_TTS_TEXT)
+$s.Dispose()
+"""
+tts_lock = threading.Lock()
+tts_cache = {}
+
+
+def synth_wav(text):
+    """Turn a question into WAV audio. Returns bytes, or None if no voice is available."""
+    text = re.sub(r"\s+", " ", text).strip()[:300]
+    if not text:
+        return None
+    if text in tts_cache:
+        return tts_cache[text]
+    out = SESSIONS.parent / f"tts-{secrets.token_hex(4)}.wav"
+    env = dict(os.environ, LC_TTS_TEXT=text, LC_TTS_OUT=str(out))   # text passed safely, never as code
+    try:
+        with tts_lock:
+            if sys.platform == "win32":
+                subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", TTS_PS], env=env,
+                               timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                engine = shutil.which("espeak-ng") or shutil.which("espeak")
+                if not engine:
+                    return None
+                subprocess.run([engine, "-s", "140", "-w", str(out), text], timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data = out.read_bytes() if out.exists() else None
+    except Exception as e:
+        print("!! voice failed:", e)
+        data = None
+    finally:
+        try:
+            out.unlink()
+        except Exception:
+            pass
+    if data and len(data) > 1000:
+        if len(tts_cache) > 50:
+            tts_cache.clear()
+        tts_cache[text] = data
+        return data
+    return None
+
+
 # ---------------------------------------------------------------- app
 
 from contextlib import asynccontextmanager
@@ -697,6 +751,22 @@ async def ask(request: Request):
             print("!! AI question failed:", e)
             return {"fallback": True, "reason": "error"}
     return {"question": q} if q else {"fallback": True, "reason": "empty"}
+
+
+@app.post("/tts")
+async def tts(request: Request):
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    if not s or not secrets.compare_digest(tok, s.token):
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    try:
+        text = str((await request.json()).get("text", ""))
+    except Exception:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    wav = await run_in_threadpool(synth_wav, text)
+    if not wav:
+        return JSONResponse({"error": "no voice available"}, status_code=503)
+    return Response(wav, media_type="audio/wav")
 
 
 def sse(event):

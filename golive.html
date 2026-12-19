@@ -127,12 +127,39 @@ function tone(freq, dur, vol, at = 0) {
 const playTick = () => tone(880, 0.04, 0.12);
 const playAlarm = () => [1200, 900, 700, 500, 350, 200].forEach((f, i) => tone(f, 0.3, 0.35, i * 0.35));
 
-function speak(text) {
+// The interviewer's voice. Made on the stage laptop and played into the stream, so viewers
+// and recordings hear it. Falls back to the browser's own voice (streamer only) if that fails.
+let voiceUntil = 0, voiceSource = null;
+function speakLocal(text) {
   try {
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text); u.rate = 0.8; u.pitch = 0.5;
     speechSynthesis.speak(u);
   } catch (e) {}
+}
+async function speak(text) {
+  if (!live || !token) return speakLocal(text);
+  try {
+    const r = await fetch(SRC + "/tts", { method: "POST",
+      headers: { "Content-Type": "application/json", "x-session-token": token }, body: JSON.stringify({ text }) });
+    if (!r.ok) throw new Error("no voice");
+    const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+    if (onBreak) return;
+    stopVoice();
+    voiceSource = audioCtx.createBufferSource();
+    voiceSource.buffer = buf;
+    const g = audioCtx.createGain(); g.gain.value = 1.0;
+    voiceSource.connect(g); g.connect(sfxOut);          // sfxOut goes to the speakers AND the stream
+    voiceSource.start();
+    voiceUntil = performance.now() + buf.duration * 1000 + 800;
+  } catch (e) {
+    speakLocal(text);
+  }
+}
+function stopVoice() {
+  try { voiceSource && voiceSource.stop(); } catch (e) {}
+  voiceSource = null; voiceUntil = 0;
+  try { speechSynthesis.cancel(); } catch (e) {}
 }
 
 // ---------------------------------------------------------------- speech-to-text (worker)
@@ -156,6 +183,7 @@ function startWhisper() {
 
 function sendWindow() {
   if (!whisperReady || whisperBusy || onBreak || !pcm.length) return;
+  if (performance.now() < voiceUntil) return;          // the interviewer is talking - don't caption it
   const need = Math.ceil(pcmRate * 6 / 4096);
   const chunks = pcm.slice(-need);
   let len = 0; for (const c of chunks) len += c.length;
@@ -282,7 +310,7 @@ function fmt(sec) {
 
 function frame() {
   const t = performance.now(), nowS = Date.now() / 1000;
-  const speaking = analyser && !onBreak && level() > AUDIO_THRESHOLD;
+  const speaking = analyser && !onBreak && t > voiceUntil && level() > AUDIO_THRESHOLD;
   if (speaking) { silenceStart = null; alarmPlayed = false; pauseStart = null; }
   else if (!onBreak) { if (!silenceStart) silenceStart = nowS; if (!pauseStart) pauseStart = nowS; }
   let elapsed = 0;
@@ -488,7 +516,7 @@ $("stopBtn").onclick = () => {
 $("breakBtn").onclick = () => {
   onBreak = !onBreak;
   micGain.gain.value = onBreak ? 0 : 1;
-  if (onBreak) { breakStart = Date.now() / 1000; speechSynthesis.cancel(); question = ""; pushFeed("marker", "— BREAK —"); }
+  if (onBreak) { breakStart = Date.now() / 1000; stopVoice(); question = ""; pushFeed("marker", "— BREAK —"); }
   else { silenceStart = null; pushFeed("marker", "— BACK —"); }
   $("breakBtn").textContent = onBreak ? "End break" : "Break";
 };
