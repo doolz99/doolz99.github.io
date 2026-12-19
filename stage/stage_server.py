@@ -62,6 +62,17 @@ DATA = Path(CFG["data_dir"])
 SESSIONS = DATA / "sessions"
 SESSIONS.mkdir(parents=True, exist_ok=True)
 PAST_FILE = DATA / "past.json"
+SETTINGS_FILE = DATA / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+SETTINGS = {"p2p": False, **load_settings()}   # viewer-to-viewer sharing: off until you switch it on
 REPORTS_FILE = DATA / "reports.jsonl"
 
 ADMIN_KEY_FILE = STAGE / "admin-key.txt"
@@ -235,10 +246,12 @@ lock = asyncio.Lock()
 def status_dict():
     s = current
     if not s:
-        return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok}
+        return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok,
+                "p2p": SETTINGS["p2p"]}
     counted = (s.last_data if s.state == "grace" else now()) - s.started
     return {"state": s.state, "name": s.name, "session_id": s.id, "started": s.started,
-            "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok}
+            "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok,
+            "p2p": SETTINGS["p2p"]}
 
 
 def remove_dir(path: Path):
@@ -776,6 +789,21 @@ async def admin_kill(request: Request):
         return {"ok": True, "note": "nobody is live"}
     await end_session(force_delete=True, reason="ended by admin")
     return {"ok": True}
+
+
+@app.post("/admin/p2p")
+async def admin_p2p(request: Request):
+    if not is_admin(request):
+        return JSONResponse({"error": "wrong key"}, status_code=403)
+    try:
+        on = bool((await request.json()).get("on"))
+    except Exception:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    SETTINGS["p2p"] = on
+    SETTINGS_FILE.write_text(json.dumps(SETTINGS), encoding="utf-8")
+    broadcast({"id": 0, "t": now(), "type": "session", "text": json.dumps(status_dict())}, keep=False)
+    print(f"== Viewer sharing (P2P) switched {'ON' if on else 'OFF'}.")
+    return {"ok": True, "p2p": on}
 
 
 @app.post("/admin/delete/{sid}")

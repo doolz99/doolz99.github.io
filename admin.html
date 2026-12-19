@@ -41,6 +41,11 @@
           `<b>${esc(st.name)}</b> — ${st.state} — ${(st.elapsed / 3600).toFixed(2)} h of ${st.target / 3600} h<br>
            <button class="red" id="kill">End this stream and delete it</button>`}
       </section>
+      <section><h2>VIEWER SHARING</h2>
+        ${st.p2p ? "<b>ON</b> - viewers pass video to each other (handles big audiences; viewers' IPs are visible to each other)."
+                 : "<b>OFF</b> - all video comes from the stage (no IPs shared; about 15-20 viewers max)."}
+        <br><button id="p2p">${st.p2p ? "Turn sharing off" : "Turn sharing on"}</button>
+      </section>
       <section><h2>REPORTS (newest first)</h2>
         ${d.reports.length ? d.reports.map(x => `<div class="row"><span>${esc(x.reason)}</span><small>${esc(x.streamer || "")} ${esc(x.t)}</small></div>`).join("") : "None."}
       </section>
@@ -48,6 +53,12 @@
         ${d.past.length ? d.past.map(p => `<div class="row"><span><a href="past.html?id=${encodeURIComponent(p.id)}" style="color:#9cf">${esc(p.name)}</a> <small>${esc(p.started)} · ${(p.duration / 3600).toFixed(1)} h</small></span><button class="red" data-del="${esc(p.id)}">Delete</button></div>`).join("") : "None yet."}
       </section>
       <section><h2>STAGE</h2>Free space: ${d.free_gb} GB · Publishing to the site: ${d.github ? "on" : "OFF (no github-token.txt)"}</section>`;
+    $("p2p").onclick = async () => {
+      await fetch(src.replace(/\/+$/, "") + "/admin/p2p", { method: "POST",
+        headers: { "x-admin-key": $("key").value.trim(), "Content-Type": "application/json" },
+        body: JSON.stringify({ on: !st.p2p }) });
+      load();
+    };
     const k = $("kill");
     if (k) k.onclick = async () => { if (confirm(`End ${st.name}'s stream now and delete the recording?`)) { await call("/admin/kill", "POST"); load(); } };
     document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {

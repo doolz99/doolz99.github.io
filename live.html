@@ -67,7 +67,7 @@
   <aside>
     <h2>LIVE TRANSCRIPT</h2>
     <div id="feed"></div>
-    <div id="stats">Video is shared between viewers (peer-to-peer) to keep the stream free. Your IP address is visible to other viewers you connect with.<br><span id="p2p"></span></div>
+    <div id="stats"><span id="share">Video comes straight from the stage. Your IP address isn't shared with other viewers.</span><br><span id="p2p"></span></div>
   </aside>
 </main>
 
@@ -88,7 +88,7 @@
   const HLS_URL = src + "/live/index.m3u8";
 
   let p2pUp = 0, p2pDown = 0, httpDown = 0, peers = 0, retryTimer = null, hls = null;
-  let status = { state: "idle" }, currentSession = null;
+  let status = { state: "idle" }, currentSession = null, p2pOn = null;
 
   function setLive(on, msg) {
     $("dot").classList.toggle("on", on);
@@ -110,12 +110,22 @@
     const done = st.elapsed >= st.target;
     $("who").textContent = `${st.name} · ${done ? "24h complete" : "hour " + (Math.floor(st.elapsed / 3600) + 1) + " of 24"} · ${fmt(st.elapsed)}` + (st.state === "grace" ? " · reconnecting…" : "");
   }
+  function updateShareNote() {
+    $("share").textContent = p2pOn
+      ? "This stream is busy, so video is shared between viewers (peer-to-peer) to keep it running. Your IP address is visible to other viewers you connect with."
+      : "Video comes straight from the stage. Your IP address isn't shared with other viewers.";
+  }
+  // If the owner switches sharing on/off, reconnect the player the new way.
+  function checkShareChange() {
+    if (hls && p2pOn !== null && !!status.p2p !== p2pOn) startVideo();
+  }
   async function pollStatus() {
     try { status = await (await fetch(src + "/status", { cache: "no-store" })).json(); }
     catch (e) { status = { state: "idle" }; }
     if (status.state !== "idle" && status.session_id !== currentSession) {
       currentSession = status.session_id; startVideo();
     }
+    checkShareChange();
     showStatus();
   }
   setInterval(() => { if (status.state !== "idle") { status.elapsed += 1; showStatus(); } }, 1000);
@@ -127,7 +137,9 @@
     if (hls) { hls.destroy(); hls = null; }
     if (status.state === "idle") return;
     if (!window.Hls || !Hls.isSupported()) { video.src = HLS_URL; video.play().catch(() => {}); return; }
-    const P2P = window.p2pml && p2pml.hlsjs && p2pml.hlsjs.HlsJsP2PEngine;
+    p2pOn = !!status.p2p;
+    updateShareNote();
+    const P2P = p2pOn && window.p2pml && p2pml.hlsjs && p2pml.hlsjs.HlsJsP2PEngine;
     const HlsClass = P2P ? P2P.injectMixin(Hls) : Hls;
     hls = new HlsClass({
       liveSyncDurationCount: 3,
@@ -179,7 +191,7 @@
       try {
         const st = JSON.parse(e.text);
         if (st.state === "idle") { status = { state: "idle" }; currentSession = null; if (hls) { hls.destroy(); hls = null; } showStatus(); }
-        else { const fresh = st.session_id !== currentSession; status = st; if (fresh) { feedEl.innerHTML = ""; currentSession = st.session_id; startVideo(); } showStatus(); }
+        else { const fresh = st.session_id !== currentSession; status = st; if (fresh) { feedEl.innerHTML = ""; currentSession = st.session_id; startVideo(); } else checkShareChange(); showStatus(); }
       } catch (err) {}
       return;
     }
