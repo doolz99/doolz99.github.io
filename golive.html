@@ -614,7 +614,6 @@ async function maybeIllustrate(text) {
 function drawPage(pg, offsetX, alpha) {
   const { items } = layout(pg);
   ctx.save(); ctx.globalAlpha = alpha; ctx.translate(offsetX, 0);
-  ctx.translate(PAGE.x + PAGE.w / 2, PAGE.y + PAGE.h / 2); ctx.rotate(-0.012); ctx.translate(-PAGE.x - PAGE.w / 2, -PAGE.y - PAGE.h / 2);
   // stack of finished pages behind (gets thicker as the run goes on)
   const edges = Math.min(5, Math.ceil(Math.log2(pg.num + 1)));
   for (let i = edges; i >= 1; i--) {
@@ -939,7 +938,6 @@ function frame() {
       }
       ctx.restore();
     }
-    flashbackLook(ratio);                              // the longer the silence, the older the picture looks
   }
   if (!onBreak) {
     ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
