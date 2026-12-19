@@ -685,6 +685,7 @@ async def lifespan(_app):
     task = asyncio.create_task(grace_watcher())
     asyncio.create_task(chapter_watcher())
     asyncio.create_task(library_filler())
+    asyncio.create_task(run_in_threadpool(fetch_school_sounds))
 
     async def ai_watch():          # notice if Ollama starts/stops later
         while True:
@@ -1401,6 +1402,75 @@ async def library_filler():
             reported = ready
             print(f"Picture library: {ready} of {len(todo)} words ready.")
     lib_save(force=True)
+
+
+# ---------------------------------------------------------------- school sounds (the silence flashback)
+# Real recordings from Freesound, only ever used if the page says Creative Commons 0 (free for any use).
+SCHOOL_SOUNDS = [("bell", 217486), ("class", 258094), ("class", 417041), ("crowd", 432331), ("hall", 706989),
+                 ("hall", 401992), ("play", 82368), ("play", 252684), ("play", 96348), ("chalk", 153143),
+                 ("chalk", 233049), ("whistle", 90743), ("kids", 217491)]
+SOUNDS = DATA / "school-sounds"
+SOUNDS.mkdir(parents=True, exist_ok=True)
+
+
+def sounds_index():
+    try:
+        return json.loads((SOUNDS / "index.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def fetch_school_sounds():
+    idx, changed = sounds_index(), False
+    for role, sid in SCHOOL_SOUNDS:
+        key = str(sid)
+        if key in idx and (idx[key].get("skip") or (SOUNDS / f"{sid}.mp3").exists()):
+            continue
+        try:
+            page, _ = http_get(f"https://freesound.org/s/{sid}/", timeout=20, limit=3_000_000)
+            html = page.decode("utf-8", "replace")
+            if "/licenses/zero/" not in html and "Creative Commons 0" not in html:
+                idx[key] = {"role": role, "skip": "not CC0"}
+                changed = True
+                print(f"== school sound {sid}: skipped (not Creative Commons 0)")
+                continue
+            m = re.search(r"https://cdn\.freesound\.org/previews/\d+/\d+_\d+-[lh]q\.mp3", html)
+            if not m:
+                continue
+            audio = None
+            for url in (re.sub(r"-[lh]q\.mp3$", "-hq.mp3", m.group(0)), m.group(0)):
+                try:
+                    audio, _ = http_get(url, timeout=60, limit=20_000_000)
+                    if len(audio) > 5000:
+                        break
+                except Exception:
+                    audio = None
+            if not audio:
+                continue
+            (SOUNDS / f"{sid}.mp3").write_bytes(audio)
+            title = re.search(r"<title>(.*?)</title>", html, re.S)
+            idx[key] = {"role": role, "title": strip_html(title.group(1) if title else "")[:80],
+                        "source": f"https://freesound.org/s/{sid}/", "license": "CC0"}
+            changed = True
+            print(f"== school sound {sid} ({role}): downloaded")
+        except Exception as e:
+            print(f"!! school sound {sid} couldn't be downloaded: {e}")
+    if changed:
+        (SOUNDS / "index.json").write_text(json.dumps(idx, indent=1), encoding="utf-8")
+
+
+@app.get("/sounds")
+async def sounds_list():
+    idx = sounds_index()
+    return [{"role": v["role"], "url": f"/sound/{k}.mp3"} for k, v in idx.items()
+            if not v.get("skip") and (SOUNDS / f"{k}.mp3").exists()]
+
+
+@app.get("/sound/{name}")
+async def sound_file(name: str):
+    if not re.match(r"^\d{2,9}\.mp3$", name) or not (SOUNDS / name).exists():
+        return Response(status_code=404)
+    return FileResponse(SOUNDS / name, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.post("/mention")
