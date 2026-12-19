@@ -47,6 +47,8 @@ DEFAULT_CONFIG = {
     "mapillary_token": "",         # optional free token from mapillary.com for street-level photos of places
     "klipy_key": "",               # free key from klipy.com/developers: turns on GIFs in the picture pile
     "klipy_filter": "medium",      # KLIPY content filter: off | low | medium | high
+    "auto_gifs": False,            # true = feeling words (laughing, crying...) pull GIFs by themselves
+    "clipart": True,               # everyday things as clipart (false = photos)
 }
 
 
@@ -1633,7 +1635,7 @@ def mentions(text):
             nxt = toks[i + 1][0].lower() if i + 1 < len(toks) else ""
             out.append(("name", w, w + "|" + MEDIA_HINT.get(nxt, "-")))   # rare word: Wikipedia only, no map search
         i += 1
-    if KLIPY_KEY:
+    if KLIPY_KEY and CFG.get("auto_gifs", False):     # feeling words -> GIFs (off unless switched on)
         for t, _ in toks:
             g = GIF_WORDS.get(t.lower())
             if g:
@@ -1799,6 +1801,79 @@ def map_tile(lat, lon, zoom=15):
             "source": "https://www.openstreetmap.org/copyright"} if img else None
 
 
+# ---------- clipart: everyday things as matching clipart (Microsoft Fluent Emoji first), from Iconify
+CLIP_SETS = ["fluent-emoji-flat", "noto", "openmoji"]
+CLIP_CREDIT = {"fluent-emoji-flat": ("Microsoft Fluent Emoji", "MIT"), "noto": ("Google Noto Emoji", "Apache 2.0"),
+               "openmoji": ("OpenMoji", "CC BY-SA 4.0")}
+CLIP_WORDS = {    # what the emoji sets call some everyday things
+    "car": "automobile", "ute": "pickup-truck", "truck": "delivery-truck", "phone": "mobile-phone",
+    "mobile phone": "mobile-phone", "smartphone": "mobile-phone", "iphone": "mobile-phone", "tv": "television",
+    "couch": "couch-and-lamp", "sofa": "couch-and-lamp", "bike": "bicycle", "chips": "french-fries", "fries": "french-fries",
+    "lollies": "candy", "lolly": "candy", "sweets": "candy", "coffee": "hot-beverage", "tea": "teacup-without-handle",
+    "rubbish bin": "wastebasket", "bin": "wastebasket", "plane": "airplane", "aeroplane": "airplane", "jet": "airplane",
+    "computer": "laptop", "money": "money-bag", "cash": "dollar-banknote", "moon": "crescent-moon", "rain": "cloud-with-rain",
+    "snow": "snowflake", "beach": "beach-with-umbrella", "ocean": "water-wave", "sea": "water-wave", "wave": "water-wave",
+    "cake": "shortcake", "burger": "hamburger", "ice cream": "soft-ice-cream", "book": "closed-book", "books": "books",
+    "music": "musical-notes", "shoe": "running-shoe", "shoes": "running-shoe", "sneakers": "running-shoe",
+    "hat": "billed-cap", "cap": "billed-cap", "clock": "mantelpiece-clock", "alarm clock": "alarm-clock",
+    "house": "house", "home": "house", "school": "school", "hospital": "hospital", "church": "church", "tree": "deciduous-tree",
+    "trees": "deciduous-tree", "palm tree": "palm-tree", "gum tree": "deciduous-tree", "flower": "blossom", "flowers": "bouquet",
+    "dog": "dog", "puppy": "dog-face", "cat": "cat", "kitten": "cat-face", "mouse": "mouse", "computer mouse": "computer-mouse",
+    "police": "police-officer", "police car": "police-car", "doctor": "health-worker", "teacher": "teacher", "kid": "child",
+    "baby": "baby", "pizza": "pizza", "bread": "bread", "toast": "bread", "egg": "egg", "eggs": "egg", "milk": "glass-of-milk",
+    "water": "droplet", "beer": "beer-mug", "wine": "wine-glass", "soda": "cup-with-straw", "coke": "cup-with-straw",
+    "juice": "beverage-box", "fire": "fire", "campfire": "fire", "sun": "sun", "sunset": "sunset", "sunrise": "sunrise",
+    "storm": "cloud-with-lightning-and-rain", "lightning": "high-voltage", "cloud": "cloud", "rainbow": "rainbow",
+    "mountain": "mountain", "volcano": "volcano", "desert": "desert", "island": "desert-island", "camera": "camera",
+    "game": "video-game", "controller": "video-game", "game console": "video-game", "headphones": "headphone",
+    "microphone": "microphone", "guitar": "guitar", "piano": "musical-keyboard", "drum": "drum", "drums": "drum",
+    "kangaroo": "kangaroo", "koala": "koala", "trampoline": "person-bouncing-ball", "fridge": "ice", "knife": "kitchen-knife",
+    "gun": "water-pistol", "sword": "dagger", "bed": "bed", "toilet": "toilet", "shower": "shower", "bath": "bathtub",
+    "key": "key", "keys": "key", "door": "door", "window": "window", "chair": "chair", "table": "chair", "lamp": "light-bulb",
+    "light": "light-bulb", "lightbulb": "light-bulb", "candle": "candle", "train": "train", "tram": "tram", "bus": "bus",
+    "boat": "sailboat", "ship": "ship", "rocket": "rocket", "letter": "envelope", "present": "wrapped-gift", "gift": "wrapped-gift",
+    "balloon": "balloon", "skateboard": "skateboard", "football": "american-football", "soccer ball": "soccer-ball",
+    "basketball": "basketball", "cricket": "cricket-game", "cricket bat": "cricket-game", "ghost": "ghost", "alien": "alien",
+    "robot": "robot", "skeleton": "skull", "zombie": "zombie", "vampire": "vampire", "dragon": "dragon", "unicorn": "unicorn",
+    "dinosaur": "t-rex", "pills": "pill", "medicine": "pill", "map": "world-map", "globe": "globe-showing-asia-australia",
+}
+SKIN = re.compile(r"-(light|medium-light|medium|medium-dark|dark)$")
+
+
+def clipart_picture(word):
+    """One clipart picture (SVG) for an everyday word, or None."""
+    want = CLIP_WORDS.get(word, word).replace(" ", "-").lower()
+    q = want.split("-")[0]                              # search by the first word, pick the exact name below
+    data, _ = http_get("https://api.iconify.design/search?" + urllib.parse.urlencode(
+        {"query": q, "limit": 96, "prefixes": ",".join(CLIP_SETS)}))
+    icons = json.loads(data).get("icons", [])
+    singular = re.sub(r"(ies)$", "y", re.sub(r"(?<=[^s])s$", "", want))
+    best = None
+    for full in icons:
+        prefix, _, name = full.partition(":")
+        if prefix not in CLIP_SETS:
+            continue
+        toks = name.split("-")
+        if name in (want, singular):
+            score = 0                                   # exactly the thing
+        elif want in toks or singular in toks or name.endswith("-" + want):
+            score = 1 + len(toks)                       # 'racing-car' for car: close enough, shorter is better
+        else:
+            continue
+        score += CLIP_SETS.index(prefix) * 10 + (5 if SKIN.search(name) else 0)
+        if best is None or score < best[0]:
+            best = (score, prefix, name)
+    if not best:
+        return None
+    _, prefix, name = best
+    svg, _ = http_get(f"https://api.iconify.design/{prefix}/{name}.svg?height=512", limit=2_000_000)
+    if b"<svg" not in svg[:400]:
+        return None
+    who, lic = CLIP_CREDIT[prefix]
+    return {"bytes": svg, "ext": "svg", "title": name, "creator": who, "license": lic,
+            "source": f"https://icon-sets.iconify.design/{prefix}/{name}/"}
+
+
 def lib_store(key, pics, kind):
     """Save pictures for a key into the library. pics: list of picture dicts (may be empty = nothing found)."""
     entries = []
@@ -1830,6 +1905,9 @@ def lib_lookup(kind, label, search):
             search = search.lstrip("?")
             if kind == "gif":
                 pics = klipy_gifs(search)
+            elif kind == "clip":
+                p = clipart_picture(search.lower())
+                pics = [p] if p else []
             elif kind == "thing":
                 p = wiki_picture(search, label) or (asked and wiki_picture(search, label, search=True)) \
                     or commons_picture(search) or openverse_picture(search)
@@ -1913,7 +1991,11 @@ async def pile_worker(s):
 
 async def pile_one(s, kind, label, search, key, big):
     if True:
-        entry = await run_in_threadpool(lib_lookup, kind, label, search)
+        entry = None
+        if kind == "thing" and CFG.get("clipart", True):    # everyday things as clipart; a photo only if there's none
+            entry = await run_in_threadpool(lib_lookup, "clip", label, search.lstrip("?"))
+        if not entry:
+            entry = await run_in_threadpool(lib_lookup, kind, label, search)
         if big and not entry:
             await tell_streamer({"notice": f"No picture found for: {label}"})
         if not entry or current is not s:
@@ -1924,8 +2006,8 @@ async def pile_one(s, kind, label, search, key, big):
         if fkey not in s.pile_files:
             d = s.dir / "pics"
             d.mkdir(exist_ok=True)
-            video = pic["file"].endswith(".mp4")
-            name = f"{'g' if video else 'p'}{len(s.pile_files) + 1:05d}.{'mp4' if video else 'jpg'}"
+            video, svg = pic["file"].endswith(".mp4"), pic["file"].endswith(".svg")
+            name = f"{'g' if video else 'p'}{len(s.pile_files) + 1:05d}.{'mp4' if video else 'svg' if svg else 'jpg'}"
             try:
                 shutil.copyfile(LIBRARY / pic["file"], d / name)
             except Exception:
@@ -1939,6 +2021,7 @@ async def pile_one(s, kind, label, search, key, big):
                 pass
         await tell_streamer({"pile": {"url": f"/pic/{s.id}/{s.pile_files[fkey]}", "label": label, "count": n,
                                       "kind": entry["kind"], "big": big, "video": s.pile_files[fkey].endswith(".mp4"),
+                                      "clip": s.pile_files[fkey].endswith(".svg"),
                                       "credit": f"{pic.get('creator') or 'unknown'}, {pic.get('license') or 'see source'}"}})
 
 
@@ -1946,23 +2029,36 @@ async def library_filler():
     """When nobody is streaming, quietly fetch pictures for the word list, most common words first."""
     await asyncio.sleep(30)
     todo = [w for w in dict.fromkeys(v for v in WORDS.values())]
-    done_before = sum(1 for w, _ in todo if f"thing:{w}" in LIB)
+    clip_on = CFG.get("clipart", True)
+
+    def ready(w):
+        c = LIB.get(f"clip:{w}") if clip_on else None
+        return (c is not None and (c.get("pics") or f"thing:{w}" in LIB)) or (not clip_on and f"thing:{w}" in LIB)
+    done_before = sum(1 for w, _ in todo if ready(w))
     if done_before < len(todo):
         print(f"Picture library: {done_before} of {len(todo)} words ready - filling the rest while nobody is live.")
     reported = done_before
     for word, search in todo:
-        if f"thing:{word}" in LIB:
+        if ready(word):
             continue
         while current is not None:                     # live: leave the internet to the run
             await asyncio.sleep(30)
-        while wiki_paused() > 0:
-            await asyncio.sleep(5)
-        await run_in_threadpool(lib_lookup, "thing", word, search)
-        await asyncio.sleep(3.0)                       # slow and steady: about 20 words a minute
-        ready = sum(1 for w, _ in todo if f"thing:{w}" in LIB)
-        if ready - reported >= 200:
-            reported = ready
-            print(f"Picture library: {ready} of {len(todo)} words ready.")
+        if clip_on and f"clip:{word}" not in LIB:
+            await run_in_threadpool(lib_lookup, "clip", word, search)
+            await asyncio.sleep(0.5)
+        c = LIB.get(f"clip:{word}") if clip_on else None
+        if not (c and c.get("pics")) and f"thing:{word}" not in LIB:   # no clipart: a photo instead
+            while wiki_paused() > 0:
+                await asyncio.sleep(5)
+            await run_in_threadpool(lib_lookup, "thing", word, search)
+            await asyncio.sleep(3.0)
+        n = sum(1 for w, _ in todo if ready(w))
+        if n - reported >= 200:
+            reported = n
+            clips = sum(1 for w, _ in todo if (LIB.get(f"clip:{w}") or {}).get("pics"))
+            print(f"Picture library: {n} of {len(todo)} words ready ({clips} as clipart).")
+    clips = sum(1 for w, _ in todo if (LIB.get(f"clip:{w}") or {}).get("pics"))
+    print(f"Picture library complete: {clips} of {len(todo)} words have clipart, the rest use photos.")
     lib_save(force=True)
 
 
@@ -2049,14 +2145,14 @@ async def mention(request: Request):
 
 @app.get("/pic/{sid}/{name}")
 async def pic(sid: str, name: str):
-    if not ID_RE.match(sid) or not re.match(r"^((\d{4}|cover_\d{2}|p\d{5})\.jpg|g\d{5}\.mp4)$", name):
+    if not ID_RE.match(sid) or not re.match(r"^((\d{4}|cover_\d{2}|p\d{5})\.jpg|p\d{5}\.svg|g\d{5}\.mp4)$", name):
         return Response(status_code=404)
     if not ((current and current.id == sid) or sid in past_ids()):
         return Response(status_code=404)
     path = SESSIONS / sid / "pics" / name
     if not path.exists():
         return Response(status_code=404)
-    return FileResponse(path, media_type="video/mp4" if name.endswith(".mp4") else "image/jpeg",
+    return FileResponse(path, media_type="video/mp4" if name.endswith(".mp4") else "image/svg+xml" if name.endswith(".svg") else "image/jpeg",
                         headers={"Cache-Control": "public, max-age=86400"})
 
 

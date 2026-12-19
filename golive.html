@@ -669,12 +669,12 @@ function onImage(info) {           // a 'show me' picture: lands big on the pile
 const pile = [];                                                  // bottom first: {url, img, label, size, x, y, rot, born}
 const PILE_MAX = 30;
 let pileCredit = null, pileHasGif = false;
-const PILE_OPACITY = 0.6;                                          // 1 = solid pictures, lower = more see-through
+const PILE_OPACITY = 0.6, CLIP_OPACITY = 0.9;                     // clipart has no background, so it can be bolder                                          // 1 = solid pictures, lower = more see-through
 function onPile(p) {
   if (onBreak) return;
   const CH = MID_B - TOP;
   let e = pile.find(x => x.url === p.url);
-  if (e) pile.splice(pile.indexOf(e), 1); else e = { url: p.url, img: p.video ? loadGif(p.url) : loadPic(p.url), video: !!p.video };
+  if (e) pile.splice(pile.indexOf(e), 1); else e = { url: p.url, img: p.video ? loadGif(p.url) : loadPic(p.url), video: !!p.video, clip: !!p.clip };
   if (e.video) { try { e.img.currentTime = 0; e.img.play(); } catch (er) {} }
   // small when first said; each repeat comes back bigger and on top; 'show me' lands big
   const size = (p.big ? 360 : 140 + Math.min(5, (p.count || 1) - 1) * 45) * (0.85 + Math.random() * 0.3);
@@ -717,7 +717,7 @@ function drawPile(t, wash) {
     ctx.save();                                                   // no animation: it's just there
     ctx.translate(e.x + e.size / 2, e.y + e.size / 2); ctx.rotate(e.rot);   // centred on its spot
     // see-through, so everything layers into each other; older layers fade further
-    ctx.globalAlpha = PILE_OPACITY * Math.max(0.3, 1 - (n - 1 - i) * 0.035);
+    ctx.globalAlpha = (e.clip ? CLIP_OPACITY : PILE_OPACITY) * Math.max(0.3, 1 - (n - 1 - i) * 0.035);
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
     ctx.restore();
   });
