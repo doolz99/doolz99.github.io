@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>LiveChallenge — admin</title>
+<style>
+  body { background:#0b0b0c; color:#e8e8e8; font-family: ui-monospace, Consolas, monospace; max-width:760px; margin:0 auto; padding:20px; line-height:1.5; }
+  input { background:#111; color:#fff; border:1px solid #444; padding:6px 8px; font:inherit; width:260px; }
+  button { background:#333; color:#fff; border:none; padding:6px 12px; font:inherit; cursor:pointer; }
+  button.red { background:#9b1111; }
+  section { border:1px solid #26262a; padding:12px 14px; margin:14px 0; }
+  h2 { font-size:14px; margin:0 0 8px; color:#8a8a90; letter-spacing:.1em; }
+  .row { display:flex; justify-content:space-between; gap:10px; padding:4px 0; border-bottom:1px solid #1c1c20; }
+  small { color:#8a8a90; }
+</style>
+</head>
+<body>
+<h1 style="font-size:16px">LiveChallenge admin</h1>
+<div>Admin key (from <code>admin-key.txt</code> on the laptop): <input id="key" type="password"> <button id="save">Open</button></div>
+<div id="out"></div>
+<script>
+(async () => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  let src = new URLSearchParams(location.search).get("src");
+  if (!src) { try { src = (await (await fetch("live-config.json?t=" + Date.now(), { cache: "no-store" })).json()).src; } catch (e) {} }
+  try { $("key").value = localStorage.lcAdminKey || ""; } catch (e) {}
+  const call = (path, method = "GET") => fetch(src.replace(/\/+$/, "") + path, { method, headers: { "x-admin-key": $("key").value.trim() } });
+
+  async function load() {
+    if (!src) { $("out").textContent = "The stage is offline."; return; }
+    try { localStorage.lcAdminKey = $("key").value.trim(); } catch (e) {}
+    const r = await call("/admin/info");
+    if (!r.ok) { $("out").textContent = r.status === 403 ? "Wrong key." : "Can't reach the stage."; return; }
+    const d = await r.json(), st = d.status;
+    $("out").innerHTML = `
+      <section><h2>LIVE NOW</h2>
+        ${st.state === "idle" ? "Nobody is live." :
+          `<b>${esc(st.name)}</b> — ${st.state} — ${(st.elapsed / 3600).toFixed(2)} h of ${st.target / 3600} h<br>
+           <button class="red" id="kill">End this stream and delete it</button>`}
+      </section>
+      <section><h2>REPORTS (newest first)</h2>
+        ${d.reports.length ? d.reports.map(x => `<div class="row"><span>${esc(x.reason)}</span><small>${esc(x.streamer || "")} ${esc(x.t)}</small></div>`).join("") : "None."}
+      </section>
+      <section><h2>PAST RUNS (public)</h2>
+        ${d.past.length ? d.past.map(p => `<div class="row"><span><a href="past.html?id=${encodeURIComponent(p.id)}" style="color:#9cf">${esc(p.name)}</a> <small>${esc(p.started)} · ${(p.duration / 3600).toFixed(1)} h</small></span><button class="red" data-del="${esc(p.id)}">Delete</button></div>`).join("") : "None yet."}
+      </section>
+      <section><h2>STAGE</h2>Free space: ${d.free_gb} GB · Publishing to the site: ${d.github ? "on" : "OFF (no github-token.txt)"}</section>`;
+    const k = $("kill");
+    if (k) k.onclick = async () => { if (confirm(`End ${st.name}'s stream now and delete the recording?`)) { await call("/admin/kill", "POST"); load(); } };
+    document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+      if (confirm("Delete this run permanently (video and transcript)?")) { await call("/admin/delete/" + encodeURIComponent(b.dataset.del), "POST"); load(); }
+    });
+  }
+  $("save").onclick = load;
+  if ($("key").value) load();
+  setInterval(() => { if ($("key").value) load(); }, 20000);
+})();
+</script>
+</body>
+</html>

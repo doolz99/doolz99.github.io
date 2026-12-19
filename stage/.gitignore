@@ -1,0 +1,7 @@
+data/
+admin-key.txt
+github-token.txt
+stage-config.json
+ffmpeg.exe
+cloudflared.exe
+__pycache__/

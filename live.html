@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LiveChallenge</title>
+<title>LiveChallenge — watch</title>
 <style>
   :root { --bg:#0b0b0c; --panel:#141416; --line:#26262a; --text:#e8e8e8; --dim:#8a8a90; --red:#d22; --q:#9cc4ff; }
   * { box-sizing: border-box; }
@@ -15,6 +15,9 @@
   .dot.on { background:var(--red); box-shadow:0 0 8px var(--red); animation:pulse 1.6s infinite; }
   @keyframes pulse { 50% { opacity:.4; } }
   #state { color:var(--dim); }
+  #who { color:var(--text); overflow:hidden; text-overflow:ellipsis; }
+  #prog { height:3px; background:#1d1d20; } #prog div { height:100%; width:0; background:var(--red); transition:width 1s; }
+  #reportBtn { background:none; border:1px solid var(--line); color:var(--dim); font:inherit; font-size:12px; padding:3px 8px; cursor:pointer; }
   header .sp { flex:1; }
   header a { color:var(--dim); }
   main { flex:1; display:flex; min-height:0; }
@@ -47,10 +50,14 @@
 <header>
   <h1><span class="dot" id="dot"></span>LIVECHALLENGE</h1>
   <span id="state">connecting…</span>
+  <span id="who"></span>
   <span class="sp"></span>
   <span id="viewers"></span>
-  <a href="./">doolworld</a>
+  <a href="past.html">past runs</a>
+  <a href="golive.html">go live</a>
+  <button id="reportBtn" title="Report this stream to the site owner">report</button>
 </header>
+<div id="prog"><div></div></div>
 <main>
   <div id="stage">
     <video id="video" playsinline muted autoplay></video>
@@ -71,50 +78,66 @@
   const $ = id => document.getElementById(id);
   const video = $("video"), overlay = $("overlay"), feedEl = $("feed");
 
-  // Where the stream lives: ?src=https://xxxx.trycloudflare.com  (or live-config.json in this folder)
+  // Where the stage lives: ?src=... or live-config.json (kept up to date by the stage laptop)
   let src = new URLSearchParams(location.search).get("src");
   if (!src) {
-    try { src = (await (await fetch("live-config.json", { cache: "no-store" })).json()).src; } catch (e) {}
+    try { src = (await (await fetch("live-config.json?t=" + Date.now(), { cache: "no-store" })).json()).src; } catch (e) {}
   }
-  if (!src) {
-    $("state").textContent = "offline";
-    overlay.textContent = "The stream isn't live right now.";
-    return;
-  }
+  if (!src) { setLive(false, "offline"); overlay.textContent = "The stage is offline right now."; return; }
   src = src.replace(/\/+$/, "");
-  const HLS_URL = src + "/hls/index.m3u8";
+  const HLS_URL = src + "/live/index.m3u8";
 
-  // ---------- video ----------
   let p2pUp = 0, p2pDown = 0, httpDown = 0, peers = 0, retryTimer = null, hls = null;
+  let status = { state: "idle" }, currentSession = null;
 
   function setLive(on, msg) {
     $("dot").classList.toggle("on", on);
     $("state").textContent = on ? "live" : (msg || "offline");
     overlay.textContent = on ? "" : (msg || "waiting for stream…");
   }
+  const fmt = s => { s = Math.max(0, Math.floor(s)); return [s / 3600 | 0, (s % 3600) / 60 | 0, s % 60].map(n => String(n).padStart(2, "0")).join(":"); };
 
+  function showStatus() {
+    const st = status;
+    if (st.state === "idle") {
+      $("who").textContent = ""; $("prog").firstChild.style.width = "0";
+      setLive(false, "nobody is live");
+      overlay.innerHTML = 'Nobody is live right now. <a href="golive.html" style="color:#9cf;pointer-events:auto">Go live</a> or see <a href="past.html" style="color:#9cf;pointer-events:auto">past runs</a>.';
+      return;
+    }
+    const pct = Math.min(100, st.elapsed / st.target * 100);
+    $("prog").firstChild.style.width = pct + "%";
+    const done = st.elapsed >= st.target;
+    $("who").textContent = `${st.name} · ${done ? "24h complete" : "hour " + (Math.floor(st.elapsed / 3600) + 1) + " of 24"} · ${fmt(st.elapsed)}` + (st.state === "grace" ? " · reconnecting…" : "");
+  }
+  async function pollStatus() {
+    try { status = await (await fetch(src + "/status", { cache: "no-store" })).json(); }
+    catch (e) { status = { state: "idle" }; }
+    if (status.state !== "idle" && status.session_id !== currentSession) {
+      currentSession = status.session_id; startVideo();
+    }
+    showStatus();
+  }
+  setInterval(() => { if (status.state !== "idle") { status.elapsed += 1; showStatus(); } }, 1000);
+  setInterval(pollStatus, 15000);
+
+  // ---------- video
   function startVideo() {
     clearTimeout(retryTimer);
     if (hls) { hls.destroy(); hls = null; }
-    if (!window.Hls || !Hls.isSupported()) {
-      // Fallback (no P2P): browsers with built-in HLS
-      video.src = HLS_URL;
-      video.play().catch(() => {});
-      return;
-    }
+    if (status.state === "idle") return;
+    if (!window.Hls || !Hls.isSupported()) { video.src = HLS_URL; video.play().catch(() => {}); return; }
     const P2P = window.p2pml && p2pml.hlsjs && p2pml.hlsjs.HlsJsP2PEngine;
     const HlsClass = P2P ? P2P.injectMixin(Hls) : Hls;
     hls = new HlsClass({
-      liveSyncDurationCount: 4,
+      liveSyncDurationCount: 3,
       p2p: P2P ? {
-        core: { swarmId: "doolz99-livechallenge" },
+        core: { swarmId: "doolz99-livechallenge-" + (currentSession || "") },
         onHlsJsCreated(h) {
           h.p2pEngine.addEventListener("onPeerConnect", () => { peers++; });
           h.p2pEngine.addEventListener("onPeerClose", () => { peers = Math.max(0, peers - 1); });
-          h.p2pEngine.addEventListener("onChunkDownloaded", (bytes, source) => {
-            if (source === "http") httpDown += bytes; else p2pDown += bytes;
-          });
-          h.p2pEngine.addEventListener("onChunkUploaded", (bytes) => { p2pUp += bytes; });
+          h.p2pEngine.addEventListener("onChunkDownloaded", (bytes, source) => { if (source === "http") httpDown += bytes; else p2pDown += bytes; });
+          h.p2pEngine.addEventListener("onChunkUploaded", bytes => { p2pUp += bytes; });
         }
       } : undefined
     });
@@ -130,30 +153,40 @@
       retryTimer = setTimeout(startVideo, 6000);
     });
   }
-
   $("unmute").onclick = () => { video.muted = false; video.play(); $("unmute").style.display = "none"; };
-
   setInterval(() => {
-    const total = p2pDown + httpDown;
-    const pct = total ? Math.round(p2pDown / total * 100) : 0;
-    const mb = b => (b / 1048576).toFixed(1);
+    const total = p2pDown + httpDown, pct = total ? Math.round(p2pDown / total * 100) : 0, mb = b => (b / 1048576).toFixed(1);
     $("p2p").textContent = total ? `peers: ${peers} · from peers: ${pct}% · shared: ${mb(p2pUp)} MB` : "";
   }, 2000);
 
-  startVideo();
+  // ---------- report
+  $("reportBtn").onclick = async () => {
+    const reason = prompt("Report this stream to the site owner. What's wrong?");
+    if (!reason) return;
+    try {
+      const r = await fetch(src + "/report", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason, session_id: currentSession }) });
+      alert(r.ok ? "Thanks — reported." : "Couldn't send (try again in a minute).");
+    } catch (e) { alert("Couldn't send the report."); }
+  };
 
-  // ---------- text feed ----------
-  const fmt = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  function nearBottom() { return feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 80; }
+  // ---------- live transcript
+  const tfmt = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const nearBottom = () => feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 80;
   function addEvent(e) {
     if (e.type === "viewers") { $("viewers").textContent = `${e.text} reading`; return; }
+    if (e.type === "session") {
+      try {
+        const st = JSON.parse(e.text);
+        if (st.state === "idle") { status = { state: "idle" }; currentSession = null; if (hls) { hls.destroy(); hls = null; } showStatus(); }
+        else { const fresh = st.session_id !== currentSession; status = st; if (fresh) { feedEl.innerHTML = ""; currentSession = st.session_id; startVideo(); } showStatus(); }
+      } catch (err) {}
+      return;
+    }
     const stick = nearBottom();
     const div = document.createElement("div");
     div.className = "ev " + e.type;
-    if (e.type !== "marker") {
-      const ts = document.createElement("span"); ts.className = "ts"; ts.textContent = fmt(e.t);
-      div.appendChild(ts);
-    }
+    if (e.type !== "marker") { const ts = document.createElement("span"); ts.className = "ts"; ts.textContent = tfmt(e.t); div.appendChild(ts); }
     div.appendChild(document.createTextNode(e.text));
     feedEl.appendChild(div);
     while (feedEl.childElementCount > 600) feedEl.firstChild.remove();
@@ -161,7 +194,9 @@
   }
   const es = new EventSource(src + "/feed/events");
   es.onmessage = m => { try { addEvent(JSON.parse(m.data)); } catch (e) {} };
-  es.onerror = () => { if (!hls) setLive(false); };
+
+  await pollStatus();
+  if (status.state !== "idle" && !hls) startVideo();
 })();
 </script>
 </body>

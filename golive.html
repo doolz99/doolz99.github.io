@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveChallenge — go live</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: system-ui, sans-serif; }
+  #setup { max-width: 640px; margin: 0 auto; padding: 28px 20px 60px; line-height: 1.5; }
+  #setup h1 { font-size: 22px; margin: 0 0 6px; }
+  #setup .rules { background: #111; border: 1px solid #333; padding: 14px 18px; margin: 16px 0; font-size: 15px; }
+  #setup .rules li { margin: 4px 0; }
+  #setup label { display: block; margin: 10px 0; }
+  #setup input[type=text] { background: #111; color: #fff; border: 1px solid #444; padding: 8px 10px; font-size: 16px; width: 260px; }
+  button { background: #333; color: #fff; border: none; padding: 10px 16px; font-size: 15px; cursor: pointer; border-radius: 4px; }
+  button:hover:not(:disabled) { background: #555; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.red { background: #9b1111; }
+  #msg { margin-top: 14px; color: #f88; min-height: 1.4em; }
+  details { margin-top: 18px; color: #aaa; font-size: 14px; }
+  details input { background: #111; color: #fff; border: 1px solid #444; padding: 4px 6px; }
+  #studio { display: none; position: fixed; inset: 0; }
+  #view { position: absolute; inset: 0 0 56px 0; width: 100%; height: calc(100% - 56px); object-fit: contain; background: #000; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: #0d0d0d; border-top: 1px solid #222; font-size: 14px; }
+  #bar .sp { flex: 1; }
+  #state { color: #aaa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #warn { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(120,0,0,.85); padding: 6px 12px; font-size: 13px; display: none; border-radius: 4px; }
+  video#cam { display: none; }
+</style>
+</head>
+<body>
+
+<div id="setup">
+  <h1>LiveChallenge — go live</h1>
+  <div>Stream yourself for 24 hours straight, thinking out loud, while an automated interviewer asks you questions. One person at a time.</div>
+  <div id="stageInfo" style="margin-top:10px;color:#aaa">Checking the stage…</div>
+
+  <div class="rules">
+    <b>Before you start</b>
+    <ul>
+      <li>You must be <b>18 or older</b>.</li>
+      <li>Your camera, voice and words are <b>public and recorded</b>. A run is only kept (forever, publicly) if it reaches <b>24 hours</b>; shorter runs are deleted.</li>
+      <li>If your connection drops you have <b>2 minutes</b> to come back before the run ends.</li>
+      <li>No nudity or sexual content, nothing illegal, no hate or harassment, and don't show other people without their permission.</li>
+      <li>The site owner can end any stream at any time, and viewers can report streams.</li>
+      <li>Use <b>Break</b> whenever you need food, water or the toilet — the run keeps going. Look after yourself; you can stop any time.</li>
+      <li>If you're struggling, stop and talk to someone. In Australia: Lifeline <b>13 11 14</b>.</li>
+    </ul>
+  </div>
+
+  <label>Name shown on stream: <input type="text" id="name" maxlength="32" placeholder="your name"></label>
+  <label><input type="checkbox" id="agree"> I'm 18+ and I agree to the rules above.</label>
+  <button id="startBtn" disabled>Set up camera</button>
+  <div id="msg"></div>
+
+  <details>
+    <summary>Advanced</summary>
+    <p>Use your own Ollama (on this computer) to phrase the questions:<br>
+      URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26">
+      model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
+    <p>Leave blank to use the built-in question system.</p>
+  </details>
+</div>
+
+<div id="studio">
+  <canvas id="view" width="854" height="480"></canvas>
+  <div id="warn"></div>
+  <div id="bar">
+    <button id="goBtn" class="red" disabled>Go live</button>
+    <button id="breakBtn" disabled>Break</button>
+    <button id="askBtn">Ask now</button>
+    <span id="state">Loading…</span>
+    <span class="sp"></span>
+    <button id="stopBtn" disabled>End run</button>
+  </div>
+</div>
+<video id="cam" autoplay playsinline muted></video>
+
+<script src="questions.js"></script>
+<script>
+(() => {
+// ---------------------------------------------------------------- settings
+const W = 854, H = 480;
+const SILENCE_LIMIT = 60, QUIET_BEFORE_START = 5, AUDIO_THRESHOLD = 0.015;
+const FILLER = ["um","uh","er","ah","like","basically","literally","you know","sort of","kind of","i mean"];
+const MIN_ASK_GAP = 75;
+const HALLUCINATIONS = /^(\[?blank_audio\]?|\(.*\)|\[.*\]|you\.?|thank you\.?|thanks for watching!?|bye\.?|\.+)$/i;
+
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d"), cam = $("cam");
+
+let SRC = null, TARGET = 24 * 3600;
+let name = "", token = null, sessionId = null, started = null;
+let live = false, ended = false, userStopping = false, onBreak = false, breakStart = 0;
+let ws = null, recorder = null, recStream = null, reconnectUntil = 0;
+let viewers = 0;
+
+// ---------------------------------------------------------------- find the stage
+async function findStage() {
+  const p = new URLSearchParams(location.search).get("src");
+  if (p) return p.replace(/\/+$/, "");
+  try {
+    const c = await (await fetch("live-config.json?t=" + Date.now(), { cache: "no-store" })).json();
+    return c.src ? c.src.replace(/\/+$/, "") : null;
+  } catch (e) { return null; }
+}
+async function stageStatus() {
+  const r = await fetch(SRC + "/status", { cache: "no-store" });
+  return r.json();
+}
+
+async function initSetup() {
+  try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
+  SRC = await findStage();
+  if (!SRC) { $("stageInfo").textContent = "The stage is offline right now — try again later."; return; }
+  try {
+    const st = await stageStatus();
+    TARGET = st.target || TARGET;
+    if (st.state !== "idle") {
+      $("stageInfo").innerHTML = `<b>${esc(st.name)}</b> is live right now (hour ${Math.floor(st.elapsed / 3600)}). Only one person at a time — <a href="live.html" style="color:#9cf">watch</a>.`;
+    } else {
+      $("stageInfo").textContent = "The stage is free.";
+    }
+  } catch (e) {
+    $("stageInfo").textContent = "Can't reach the stage right now — try again later.";
+    SRC = null;
+  }
+  refreshStart();
+}
+function esc(s) { return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function refreshStart() { $("startBtn").disabled = !(SRC && $("agree").checked && $("name").value.trim()); }
+$("agree").onchange = refreshStart; $("name").oninput = refreshStart;
+
+// ---------------------------------------------------------------- camera + audio
+let audioCtx, analyser, micGain, recDest, sfxOut, pcm = [], pcmRate = 48000;
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } },
+    audio: { echoCancellation: true, noiseSuppression: true }
+  });
+  cam.srcObject = stream;
+  await cam.play().catch(() => {});
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  pcmRate = audioCtx.sampleRate;
+  const mic = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser(); analyser.fftSize = 512; mic.connect(analyser);
+  recDest = audioCtx.createMediaStreamDestination();
+  micGain = audioCtx.createGain(); mic.connect(micGain); micGain.connect(recDest);
+  sfxOut = audioCtx.createGain(); sfxOut.connect(audioCtx.destination); sfxOut.connect(recDest);  // ticks/alarm go on stream too
+  const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => {
+    pcm.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    const max = Math.ceil(pcmRate * 8 / 4096);
+    while (pcm.length > max) pcm.shift();
+  };
+  mic.connect(proc);
+  const sink = audioCtx.createGain(); sink.gain.value = 0; proc.connect(sink); sink.connect(audioCtx.destination);
+}
+
+function level() {
+  const d = new Uint8Array(analyser.frequencyBinCount);
+  analyser.getByteTimeDomainData(d);
+  let s = 0; for (let i = 0; i < d.length; i++) { const v = (d[i] - 128) / 128; s += v * v; }
+  return Math.sqrt(s / d.length);
+}
+
+function tone(freq, dur, vol, at = 0) {
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.frequency.value = freq; g.gain.value = vol;
+  o.connect(g); g.connect(sfxOut);
+  const t = audioCtx.currentTime + at; o.start(t); o.stop(t + dur);
+}
+const playTick = () => tone(880, 0.04, 0.12);
+const playAlarm = () => [1200, 900, 700, 500, 350, 200].forEach((f, i) => tone(f, 0.3, 0.35, i * 0.35));
+
+function speak(text) {
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text); u.rate = 0.8; u.pitch = 0.5;
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+
+// ---------------------------------------------------------------- speech-to-text (worker)
+let whisper = null, whisperReady = false, whisperBusy = false, lastWindowText = "", reqId = 0;
+const transcript = [];              // [{t, text}]
+let subText = "", subShownAt = 0;
+
+function startWhisper() {
+  whisper = new Worker("golive-whisper.js", { type: "module" });
+  whisper.onmessage = e => {
+    const m = e.data;
+    if (m.type === "status") setState(m.text);
+    else if (m.type === "ready") { whisperReady = true; setState(`Ready. Speech: ${m.device === "webgpu" ? "graphics card" : "CPU"}. Press Go live when you're ready.`); }
+    else if (m.type === "error") { setState("Captions unavailable (speech model didn't load). You can still go live."); warn(m.text, 8000); }
+    else if (m.type === "result") { whisperBusy = false; onWindowText(m.text); }
+  };
+  whisper.onerror = () => { setState("Captions unavailable (speech model couldn't start). You can still go live."); };
+  whisper.postMessage({ type: "load" });
+  setInterval(sendWindow, 2800);
+}
+
+function sendWindow() {
+  if (!whisperReady || whisperBusy || onBreak || !pcm.length) return;
+  const need = Math.ceil(pcmRate * 6 / 4096);
+  const chunks = pcm.slice(-need);
+  let len = 0; for (const c of chunks) len += c.length;
+  const merged = new Float32Array(len); let o = 0; for (const c of chunks) { merged.set(c, o); o += c.length; }
+  let rms = 0; for (let i = 0; i < merged.length; i += 8) rms += merged[i] * merged[i];
+  if (Math.sqrt(rms / (merged.length / 8)) < 0.006) { lastWindowText = ""; return; }   // nothing said: skip
+  const ratio = pcmRate / 16000, outLen = Math.floor(merged.length / ratio), out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) out[i] = merged[Math.floor(i * ratio)];
+  whisperBusy = true;
+  whisper.postMessage({ type: "transcribe", id: ++reqId, audio: out }, [out.buffer]);
+}
+
+const norm = s => String(s || "").toLowerCase().replace(/[^a-z0-9' ]/g, " ").split(/\s+/).filter(Boolean);
+function newPart(prev, next) {
+  const a = norm(prev), b = norm(next), raw = String(next || "").trim().split(/\s+/);
+  if (!b.length) return "";
+  if (!a.length) return next.trim();
+  for (let k = Math.min(a.length, b.length); k >= 2; k--) {
+    let ok = true; for (let i = 0; i < k; i++) if (a[a.length - k + i] !== b[i]) { ok = false; break; }
+    if (ok) return raw.length === b.length ? raw.slice(k).join(" ") : b.slice(k).join(" ");
+  }
+  if ((" " + a.join(" ") + " ").includes(" " + b.join(" ") + " ")) return "";
+  return next.trim();
+}
+
+let wordsSinceQuestion = 0;
+function onWindowText(text) {
+  if (!text || HALLUCINATIONS.test(text.trim())) return;
+  const add = newPart(lastWindowText, text);
+  lastWindowText = text;
+  subText = text; subShownAt = performance.now();
+  if (add && add.length > 1 && !HALLUCINATIONS.test(add)) {
+    transcript.push({ t: Date.now() / 1000, text: add });
+    wordsSinceQuestion += add.split(/\s+/).length;
+    if (FILLER.some(f => (" " + add.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
+    pushFeed("caption", add);
+  }
+}
+
+// ---------------------------------------------------------------- questions
+let question = "", questionAt = 0, lastAsk = 0, lastCallback = Date.now() / 1000, asking = false;
+
+async function ask() {
+  if (asking || onBreak) return;
+  asking = true;
+  const nowS = Date.now() / 1000;
+  const hour = started ? (nowS - started) / 3600 : 0;
+  const { move, question: q0 } = LCQuestions.nextQuestion({
+    hour, wordsSinceLast: wordsSinceQuestion, silentFor: silenceStart ? nowS - silenceStart : 0,
+    recent: transcript.slice(-3).map(l => l.text).join(" "), transcript,
+    lastQuestion: question, minutesSinceCallback: (nowS - lastCallback) / 60
+  });
+  let q = q0;
+  const url = $("ollamaUrl").value.trim();
+  if (url) q = await LCQuestions.ollamaRephrase(url, $("ollamaModel").value.trim() || "dolphin-mistral", move,
+                                                transcript.slice(-3).map(l => l.text).join(" "), q0);
+  if (move === "callback") lastCallback = nowS;
+  question = q; questionAt = performance.now(); lastAsk = nowS; wordsSinceQuestion = 0;
+  speak(q);
+  pushFeed("question", q);
+  asking = false;
+}
+
+// ---------------------------------------------------------------- ghosts (old lines drifting back)
+const ghosts = [];
+function scheduleGhost() {
+  setTimeout(() => {
+    if (!onBreak && transcript.length > 6 && ghosts.length < 3) {
+      const pool = transcript.slice(0, -4).filter(l => l.text.length >= 12);
+      const g = pool[Math.floor(Math.random() * pool.length)];
+      if (g) {
+        const zones = [[0.04, 0.28, 0.2, 0.38], [0.52, 0.72, 0.14, 0.32], [0.06, 0.3, 0.58, 0.72], [0.56, 0.74, 0.52, 0.7]];
+        const z = zones[Math.floor(Math.random() * zones.length)];
+        ghosts.push({ text: g.text.slice(0, 110), x: W * (z[0] + Math.random() * (z[1] - z[0])), y: H * (z[2] + Math.random() * (z[3] - z[2])),
+                      size: 15 + Math.random() * 9, born: performance.now(), life: 8000 + Math.random() * 7000 });
+        pushFeed("ghost", g.text);
+      }
+    }
+    scheduleGhost();
+  }, 12000 + Math.random() * 22000);
+}
+
+// ---------------------------------------------------------------- the frame (what viewers see)
+let silenceStart = null, alarmPlayed = false, pauseStart = null, lastTick = 0, lastHourMarked = 0;
+
+function wrap(text, maxW) {
+  const words = String(text).split(/\s+/), lines = []; let line = "";
+  for (const w of words) { const t = line ? line + " " + w : w; if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t; }
+  if (line) lines.push(line); return lines;
+}
+function fmt(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  return [Math.floor(sec / 3600), Math.floor(sec % 3600 / 60), sec % 60].map(n => String(n).padStart(2, "0")).join(":");
+}
+
+function frame() {
+  const t = performance.now(), nowS = Date.now() / 1000;
+  const speaking = analyser && !onBreak && level() > AUDIO_THRESHOLD;
+  if (speaking) { silenceStart = null; alarmPlayed = false; pauseStart = null; }
+  else if (!onBreak) { if (!silenceStart) silenceStart = nowS; if (!pauseStart) pauseStart = nowS; }
+  let elapsed = 0;
+  if (!speaking && silenceStart && !onBreak) { const raw = nowS - silenceStart; if (raw > QUIET_BEFORE_START) elapsed = raw - QUIET_BEFORE_START; }
+  const ratio = Math.min(elapsed / SILENCE_LIMIT, 1);
+
+  // camera (mirrored, cropped to fill)
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  if (cam.readyState >= 2 && !onBreak) {
+    const vw = cam.videoWidth, vh = cam.videoHeight, s = Math.max(W / vw, H / vh);
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(cam, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s); ctx.restore();
+  }
+
+  if (onBreak) {
+    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.font = "bold 40px system-ui";
+    ctx.fillText("BREAK", W / 2, H / 2 - 10);
+    ctx.font = "20px system-ui"; ctx.fillStyle = "#aaa";
+    ctx.fillText(`back soon · ${fmt(nowS - breakStart)}`, W / 2, H / 2 + 26);
+    ctx.textAlign = "left";
+  } else {
+    // red fill
+    if (ratio > 0) {
+      const flash = Math.floor(t / 1000 * (2 + ratio * 8)) % 2;
+      ctx.fillStyle = flash ? "rgba(180,0,0,0.55)" : "rgba(180,0,0,0.3)";
+      ctx.fillRect(0, H - ratio * H, W, ratio * H);
+    }
+    // ghosts
+    for (let i = ghosts.length - 1; i >= 0; i--) {
+      const g = ghosts[i], age = t - g.born;
+      if (age > g.life + 2500) { ghosts.splice(i, 1); continue; }
+      const a = age < 2500 ? age / 2500 : age > g.life ? 1 - (age - g.life) / 2500 : 1;
+      ctx.globalAlpha = 0.26 * Math.max(0, a); ctx.fillStyle = "#fff"; ctx.font = `${g.size}px system-ui`;
+      wrap(g.text, W * 0.4).forEach((l, k) => ctx.fillText(l, g.x, g.y + k * g.size * 1.2));
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // top-left: silence + run clock
+  ctx.shadowColor = "#000"; ctx.shadowBlur = 6;
+  ctx.font = "bold 26px system-ui";
+  ctx.fillStyle = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
+  ctx.fillText(`Silence: ${elapsed.toFixed(1)}s`, 14, 34);
+  ctx.font = "16px system-ui"; ctx.fillStyle = "#ddd";
+  const runT = started ? nowS - started : 0;
+  const hourNow = Math.floor(runT / 3600);
+  ctx.fillText(started ? (runT >= TARGET ? `24 HOURS COMPLETE · ${fmt(runT)}` : `Hour ${hourNow + 1} of 24 · ${fmt(runT)}`) : "Not live", 14, 58);
+  ctx.fillStyle = "#0ff"; ctx.fillText(onBreak ? "BREAK" : speaking ? "SPEAKING" : "SILENT", 14, 80);
+  // top-right: live + name
+  ctx.textAlign = "right"; ctx.font = "bold 15px system-ui";
+  ctx.fillStyle = live ? "#f33" : "#888"; ctx.fillText(live ? `● LIVE  ${name}` : name, W - 14, 26);
+  if (live) { ctx.font = "13px system-ui"; ctx.fillStyle = "#bbb"; ctx.fillText(`${viewers} reading`, W - 14, 44); }
+  ctx.textAlign = "left"; ctx.shadowBlur = 0;
+
+  // question box
+  if (question && !onBreak) {
+    const age = t - questionAt, a = age > 25000 ? Math.max(0, 1 - (age - 25000) / 1500) : 1;
+    if (a > 0) {
+      ctx.globalAlpha = a; ctx.font = "24px system-ui";
+      const lines = wrap(question, W * 0.72), lh = 30, bh = lines.length * lh + 28, bw = W * 0.78, bx = (W - bw) / 2, by = H * 0.36 - bh / 2;
+      ctx.fillStyle = "rgba(0,0,0,0.85)"; ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      lines.forEach((l, k) => ctx.fillText(l, W / 2, by + 34 + k * lh));
+      ctx.textAlign = "left"; ctx.globalAlpha = 1;
+    } else question = "";
+  }
+
+  // subtitles
+  if (subText && !onBreak) {
+    const age = t - subShownAt, a = age < 300 ? age / 300 : age > 4500 ? Math.max(0, 1 - (age - 4500) / 600) : 1;
+    if (a > 0) {
+      ctx.globalAlpha = a; ctx.font = "22px system-ui";
+      const lines = wrap(subText, W - 60).slice(-2), lh = 28, bh = lines.length * lh + 16;
+      ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, H - bh - 10, W, bh);
+      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      lines.forEach((l, k) => ctx.fillText(l, W / 2, H - bh + 14 + k * lh));
+      ctx.textAlign = "left"; ctx.globalAlpha = 1;
+    }
+  }
+
+  // sounds + markers
+  if (!onBreak) {
+    if (elapsed >= SILENCE_LIMIT && !alarmPlayed) { alarmPlayed = true; playAlarm(); pushFeed("marker", "— 60 SECONDS OF SILENCE —"); }
+    if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
+      const iv = Math.max(0.15, 1.2 - ratio);
+      if (nowS - lastTick > iv) { playTick(); lastTick = nowS; }
+    }
+  }
+  if (started && hourNow > lastHourMarked) {
+    lastHourMarked = hourNow;
+    pushFeed("marker", hourNow === 24 ? "— 24 HOURS —" : `— HOUR ${hourNow} —`);
+  }
+
+  // automatic questions at natural pauses
+  const pauseLen = pauseStart ? nowS - pauseStart : 0;
+  if (live && !onBreak && !asking && nowS - lastAsk > MIN_ASK_GAP && pauseLen > 10 && pauseLen < 28 && Math.random() < 0.02) {
+    pauseStart = null; ask();
+  }
+}
+
+// Draw from a worker timer so the stream keeps moving even if the tab isn't focused.
+function startDrawing() {
+  const tw = new Worker(URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 1000 / 24);"], { type: "text/javascript" })));
+  tw.onmessage = () => { try { frame(); } catch (e) { console.error(e); } };
+}
+
+// ---------------------------------------------------------------- streaming to the stage
+function pickMime() {
+  const opts = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm", "video/mp4"];
+  return opts.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
+}
+
+function startRecorder() {
+  if (!recStream) {
+    recStream = canvas.captureStream(24);
+    const a = recDest.stream.getAudioTracks()[0];
+    if (a) recStream.addTrack(a);
+  }
+  const mimeType = pickMime();
+  recorder = new MediaRecorder(recStream, { mimeType, videoBitsPerSecond: 1200000, audioBitsPerSecond: 96000 });
+  recorder.ondataavailable = e => {
+    if (e.data && e.data.size && ws && ws.readyState === 1) {
+      ws.send(e.data);
+      if (ws.bufferedAmount > 6e6) warn("Your upload can't keep up — close other apps using the internet.", 5000);
+    }
+  };
+  recorder.start(1000);
+}
+function stopRecorder() { try { if (recorder && recorder.state !== "inactive") recorder.stop(); } catch (e) {} recorder = null; }
+
+function connect(resume) {
+  return new Promise(resolve => {
+    const url = SRC.replace(/^http/, "ws") + "/ingest";
+    let settled = false;
+    try { ws = new WebSocket(url); } catch (e) { return resolve({ ok: false, error: "Can't reach the stage." }); }
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => ws.send(JSON.stringify({ name, agree: true, resume: resume || null }));
+    ws.onmessage = ev => {
+      if (typeof ev.data !== "string") return;
+      const m = JSON.parse(ev.data);
+      if (!settled) { settled = true; return resolve(m); }
+      if (m.ended) onEnded(m);
+    };
+    ws.onerror = () => { if (!settled) { settled = true; resolve({ ok: false, error: "Can't reach the stage." }); } };
+    ws.onclose = () => { if (!settled) { settled = true; resolve({ ok: false, error: "The stage closed the connection." }); } else onDrop(); };
+  });
+}
+
+async function goLive() {
+  $("goBtn").disabled = true;
+  setState("Connecting to the stage…");
+  const r = await connect(null);
+  if (!r.ok) { setState(r.error || "Couldn't go live."); $("goBtn").disabled = false; return; }
+  token = r.token; sessionId = r.session_id; started = r.started; TARGET = r.target || TARGET;
+  live = true; ended = false; lastHourMarked = 0; lastAsk = Date.now() / 1000 - MIN_ASK_GAP + 20;
+  startRecorder();
+  $("breakBtn").disabled = false; $("stopBtn").disabled = false;
+  setState("LIVE. Keep this tab open and visible.");
+  pushFeed("status", `${name} started a run`);
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+
+async function onDrop() {
+  if (ended || userStopping || !live) return;
+  stopRecorder();
+  if (!reconnectUntil) reconnectUntil = Date.now() + 115000;
+  const left = Math.round((reconnectUntil - Date.now()) / 1000);
+  if (left <= 0) { onEnded({ reason: "disconnected for too long" }); return; }
+  setState(`Connection lost — reconnecting… (${left}s left)`);
+  setTimeout(async () => {
+    const r = await connect(token);
+    if (r.ok) { reconnectUntil = 0; startRecorder(); setState("Reconnected. LIVE."); pushFeed("status", "reconnected"); }
+    else if (r.expired || r.busy) onEnded({ reason: r.error });
+    else onDrop();
+  }, 3000);
+}
+
+function onEnded(m) {
+  if (ended) return;
+  ended = true; live = false; stopRecorder();
+  try { ws && ws.close(); } catch (e) {}
+  $("goBtn").disabled = true; $("breakBtn").disabled = true; $("stopBtn").disabled = true;
+  const kept = m.kept ? " Your run passed 24 hours and has been saved." : "";
+  setState(`Run ended: ${m.reason || "ended"}.${kept}`);
+  warn(`Run ended: ${m.reason || "ended"}.${kept}`, 15000);
+  try { wakeLock && wakeLock.release(); } catch (e) {}
+}
+
+$("stopBtn").onclick = () => {
+  const runT = started ? Date.now() / 1000 - started : 0;
+  const msg = runT < TARGET
+    ? "End the run now? It hasn't reached 24 hours, so the recording will be deleted."
+    : "End the run? It has passed 24 hours and will be kept.";
+  if (!confirm(msg)) return;
+  userStopping = true;
+  pushFeed("status", "run ended by streamer");
+  setTimeout(() => {
+    stopRecorder();
+    setTimeout(() => { try { ws.send(JSON.stringify({ type: "stop" })); } catch (e) {} onEnded({ reason: "you ended it", kept: runT >= TARGET }); }, 1200);
+  }, 300);
+};
+
+$("breakBtn").onclick = () => {
+  onBreak = !onBreak;
+  micGain.gain.value = onBreak ? 0 : 1;
+  if (onBreak) { breakStart = Date.now() / 1000; speechSynthesis.cancel(); question = ""; pushFeed("marker", "— BREAK —"); }
+  else { silenceStart = null; pushFeed("marker", "— BACK —"); }
+  $("breakBtn").textContent = onBreak ? "End break" : "Break";
+};
+$("askBtn").onclick = () => ask();
+$("goBtn").onclick = goLive;
+
+// ---------------------------------------------------------------- feed + status
+function pushFeed(type, text) {
+  if (!live || !token || !text) return;
+  fetch(SRC + "/feed", {
+    method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+    body: JSON.stringify({ type, text }), keepalive: true
+  }).catch(() => {});
+}
+setInterval(async () => {
+  if (!SRC) return;
+  try { const st = await stageStatus(); viewers = st.text_viewers || 0; } catch (e) {}
+}, 10000);
+
+// ---------------------------------------------------------------- ui helpers
+let wakeLock = null, warnTimer = null;
+function setState(t) { $("state").textContent = t; }
+function warn(t, ms) { const el = $("warn"); el.textContent = t; el.style.display = "block"; clearTimeout(warnTimer); warnTimer = setTimeout(() => el.style.display = "none", ms || 4000); }
+window.addEventListener("beforeunload", e => { if (live) { e.preventDefault(); e.returnValue = ""; } });
+document.addEventListener("visibilitychange", () => { if (document.hidden && live) warn("Keep this tab visible — some browsers slow down hidden tabs.", 6000); });
+
+$("startBtn").onclick = async () => {
+  name = $("name").value.trim();
+  try { localStorage.lcOllamaUrl = $("ollamaUrl").value.trim(); localStorage.lcOllamaModel = $("ollamaModel").value.trim(); } catch (e) {}
+  $("msg").textContent = "";
+  try { await startCamera(); }
+  catch (e) { $("msg").textContent = "Camera/mic blocked: " + e.message; return; }
+  $("setup").style.display = "none"; $("studio").style.display = "block";
+  startDrawing(); startWhisper(); scheduleGhost();
+  if (!pickMime()) { setState("This browser can't stream. Use Chrome, Edge or Firefox on a computer."); return; }
+  $("goBtn").disabled = false;
+};
+
+initSetup();
+})();
+</script>
+</body>
+</html>

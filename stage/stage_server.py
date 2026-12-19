@@ -1,0 +1,754 @@
+# stage_server.py - the LiveChallenge "stage" (runs on the always-on Windows laptop)
+#
+# What it does:
+#   - one streamer at a time sends video from golive.html (WebSocket /ingest)
+#   - ffmpeg turns it into HLS video: live for viewers + the recording
+#   - 2-minute grace if a streamer drops; the 24h clock keeps running
+#   - when a run ends: kept forever if it lasted 24 hours, otherwise deleted
+#   - live transcript feed, viewer reports, admin kill switch / delete
+#   - starts a free Cloudflare tunnel and (with a GitHub token) publishes the current
+#     address, finished transcripts and the past-streams list to doolz99.github.io
+#
+# Setup + running: see README.txt in this folder.
+
+import asyncio, base64, json, os, re, secrets, shutil, subprocess, sys, threading, time, types
+import urllib.request, urllib.error
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse, FileResponse
+
+# ---------------------------------------------------------------- settings
+
+STAGE = Path(__file__).resolve().parent
+CONFIG_FILE = STAGE / "stage-config.json"
+DEFAULT_CONFIG = {
+    "data_dir": str(STAGE / "data"),   # put this on the WD drive, e.g. "E:\\LiveChallenge"
+    "port": 8790,
+    "github_repo": "doolz99/doolz99.github.io",
+    "github_branch": "main",
+    "site_url": "https://doolz99.github.io",
+    "target_hours": 24,
+    "grace_seconds": 120,
+    "min_free_gb": 15,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+        except Exception as e:
+            print("!! stage-config.json could not be read:", e)
+    else:
+        CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
+CFG = load_config()
+TARGET_SECONDS = int(os.environ.get("LC_TARGET_SECONDS") or CFG["target_hours"] * 3600)
+GRACE_SECONDS = int(os.environ.get("LC_GRACE_SECONDS") or CFG["grace_seconds"])
+PORT = int(CFG["port"])
+
+DATA = Path(CFG["data_dir"])
+SESSIONS = DATA / "sessions"
+SESSIONS.mkdir(parents=True, exist_ok=True)
+PAST_FILE = DATA / "past.json"
+REPORTS_FILE = DATA / "reports.jsonl"
+
+ADMIN_KEY_FILE = STAGE / "admin-key.txt"
+if not ADMIN_KEY_FILE.exists():
+    ADMIN_KEY_FILE.write_text(secrets.token_urlsafe(18), encoding="utf-8")
+ADMIN_KEY = ADMIN_KEY_FILE.read_text(encoding="utf-8").strip()
+
+TOKEN_FILE = STAGE / "github-token.txt"
+GITHUB_TOKEN = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""
+
+FFMPEG = str(STAGE / "ffmpeg.exe") if (STAGE / "ffmpeg.exe").exists() else (shutil.which("ffmpeg") or "ffmpeg")
+
+SEG_RE = re.compile(r"^seg_\d{6}\.ts$")
+ID_RE = re.compile(r"^[0-9A-Za-z_-]{6,40}$")
+
+
+def now():
+    return time.time()
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- GitHub publishing
+
+def gh_request(method, path, body=None):
+    url = f"https://api.github.com/repos/{CFG['github_repo']}/contents/{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "livechallenge-stage",
+    })
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def gh_sha(path):
+    try:
+        return gh_request("GET", f"{path}?ref={CFG['github_branch']}").get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def gh_put(path, content: bytes, message):
+    if not GITHUB_TOKEN:
+        return False
+    try:
+        body = {"message": message, "branch": CFG["github_branch"],
+                "content": base64.b64encode(content).decode()}
+        sha = gh_sha(path)
+        if sha:
+            body["sha"] = sha
+        gh_request("PUT", path, body)
+        return True
+    except Exception as e:
+        print(f"!! GitHub update of {path} failed: {e}")
+        return False
+
+
+def gh_delete(path, message):
+    if not GITHUB_TOKEN:
+        return False
+    try:
+        sha = gh_sha(path)
+        if sha:
+            gh_request("DELETE", path, {"message": message, "sha": sha, "branch": CFG["github_branch"]})
+        return True
+    except Exception as e:
+        print(f"!! GitHub delete of {path} failed: {e}")
+        return False
+
+
+def publish_async(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+# ---------------------------------------------------------------- past streams
+
+def load_past():
+    try:
+        return json.loads(PAST_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def save_past(items):
+    PAST_FILE.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def publish_past():
+    items = load_past()
+    gh_put("past.json", json.dumps(items, indent=2, ensure_ascii=False).encode("utf-8"),
+           "LiveChallenge: update past streams")
+
+
+# ---------------------------------------------------------------- the live session
+
+class Session:
+    def __init__(self, name):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M")
+        self.id = f"{stamp}-{secrets.token_hex(3)}"
+        self.name = name
+        self.token = secrets.token_urlsafe(24)
+        self.started = now()
+        self.last_data = self.started   # time video last arrived (the 24h check uses this)
+        self.dir = SESSIONS / self.id
+        self.dir.mkdir(parents=True)
+        self.state = "live"          # live | grace
+        self.grace_until = 0
+        self.ffmpeg = None
+        self.ws = None
+        self.ws_connected = False
+        (self.dir / "meta.json").write_text(json.dumps({
+            "id": self.id, "name": self.name, "started": self.started}), encoding="utf-8")
+
+    @property
+    def elapsed(self):
+        return now() - self.started
+
+    def start_ffmpeg(self):
+        args = [FFMPEG, "-hide_banner", "-loglevel", "error",
+                "-fflags", "+genpts", "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                "-b:v", "800k", "-maxrate", "900k", "-bufsize", "1800k",
+                "-r", "24", "-g", "96", "-keyint_min", "96", "-sc_threshold", "0",
+                "-vf", "scale=-2:480", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "1",
+                "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+                "-hls_playlist_type", "event",
+                "-hls_flags", "independent_segments+append_list",
+                "-hls_segment_filename", "seg_%06d.ts", "index.m3u8"]
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        self.ffmpeg = subprocess.Popen(args, cwd=str(self.dir), stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       creationflags=flags)
+
+        def pump(p):
+            for line in iter(p.stderr.readline, b""):
+                print("[ffmpeg]", line.decode("utf-8", "replace").rstrip())
+        threading.Thread(target=pump, args=(self.ffmpeg,), daemon=True).start()
+
+    def write(self, data: bytes):
+        p = self.ffmpeg
+        if p and p.poll() is None:
+            p.stdin.write(data)
+            p.stdin.flush()
+            self.last_data = now()
+
+    def stop_ffmpeg(self):
+        p, self.ffmpeg = self.ffmpeg, None
+        if not p:
+            return
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+current = None                  # the Session being streamed, or None
+lock = asyncio.Lock()
+
+
+def status_dict():
+    s = current
+    if not s:
+        return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers)}
+    counted = (s.last_data if s.state == "grace" else now()) - s.started
+    return {"state": s.state, "name": s.name, "session_id": s.id, "started": s.started,
+            "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers)}
+
+
+def remove_dir(path: Path):
+    for _ in range(10):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except Exception:
+            time.sleep(1)
+    print(f"!! Could not delete {path}")
+
+
+def finalize_blocking(s, force_delete=False, duration=None):
+    """End a session: keep it if it reached the target, otherwise delete it."""
+    s.stop_ffmpeg()
+    if duration is None:
+        # Count up to the last video received, so waiting out the reconnect grace doesn't count.
+        duration = getattr(s, "last_data", now()) - s.started
+    if duration >= TARGET_SECONDS and not force_delete:
+        meta = {"id": s.id, "name": s.name, "started": iso(s.started),
+                "duration": round(duration), "transcript": f"transcripts/{s.id}.jsonl"}
+        (s.dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        items = [m for m in load_past() if m["id"] != s.id]
+        items.insert(0, meta)
+        save_past(items)
+        tr = s.dir / "transcript.jsonl"
+        if tr.exists():
+            gh_put(meta["transcript"], tr.read_bytes(), f"LiveChallenge: transcript {s.id}")
+        publish_past()
+        print(f"== Run {s.id} by {s.name} KEPT ({duration/3600:.1f} h).")
+    else:
+        remove_dir(s.dir)
+        why = "removed by admin" if force_delete else f"only {duration/3600:.2f} h"
+        print(f"== Run {s.id} by {s.name} deleted ({why}).")
+
+
+async def end_session(force_delete=False, reason="ended"):
+    global current
+    async with lock:
+        s = current
+        if not s:
+            return
+        current = None
+    if s.ws is not None:
+        try:
+            kept = (s.last_data - s.started) >= TARGET_SECONDS and not force_delete
+            await s.ws.send_json({"ended": True, "reason": reason, "kept": kept})
+            await s.ws.close()
+        except Exception:
+            pass
+    broadcast({"id": 0, "t": now(), "type": "session",
+               "text": json.dumps({"state": "idle", "reason": reason})}, keep=False)
+    await run_in_threadpool(finalize_blocking, s, force_delete)
+
+
+async def grace_watcher():
+    while True:
+        await asyncio.sleep(3)
+        s = current
+        if s and s.state == "grace" and now() > s.grace_until:
+            print(f"== {s.name} did not reconnect in time.")
+            await end_session(reason="disconnected")
+
+
+def recover_unfinished():
+    """After a crash/restart: keep finished runs, delete unfinished ones."""
+    past_ids = {m["id"] for m in load_past()}
+    for d in SESSIONS.iterdir():
+        if not d.is_dir() or d.name in past_ids:
+            continue
+        try:
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            segs = sorted(d.glob("seg_*.ts"))
+            last = segs[-1].stat().st_mtime if segs else meta["started"]
+            if last - meta["started"] >= TARGET_SECONDS:
+                old = types.SimpleNamespace(id=meta["id"], name=meta["name"], dir=d,
+                                            started=meta["started"], stop_ffmpeg=lambda: None)
+                finalize_blocking(old, duration=last - meta["started"])
+            else:
+                remove_dir(d)
+                print(f"== Cleaned up unfinished run {d.name}.")
+        except Exception as e:
+            print(f"!! Could not check {d}: {e}")
+
+
+# ---------------------------------------------------------------- app
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    task = asyncio.create_task(grace_watcher())
+    yield
+    task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/status")
+async def status():
+    return status_dict()
+
+
+# ---------- ingest (the streamer's browser)
+
+@app.websocket("/ingest")
+async def ingest(ws: WebSocket):
+    global current
+    await ws.accept()
+    s = None
+    try:
+        hello = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=20))
+        name = re.sub(r"[^\w .'-]", "", str(hello.get("name", "")))[:32].strip()
+        if not hello.get("agree") or not name:
+            await ws.send_json({"ok": False, "error": "You need a name and to agree to the rules."})
+            return await ws.close()
+        async with lock:
+            c = current
+            if c and hello.get("resume") and secrets.compare_digest(str(hello["resume"]), c.token) \
+                    and not c.ws_connected:
+                s = c                                   # reconnecting within the grace period
+                s.state = "live"
+            elif c:
+                await ws.send_json({"ok": False, "busy": True,
+                                    "error": f"{c.name} is live right now. Only one person at a time."})
+                return await ws.close()
+            elif hello.get("resume"):
+                await ws.send_json({"ok": False, "expired": True,
+                                    "error": "Your run ended (offline for too long). You can start a new run."})
+                return await ws.close()
+            else:
+                free_gb = shutil.disk_usage(DATA).free / 1e9
+                if free_gb < CFG["min_free_gb"]:
+                    await ws.send_json({"ok": False, "error": "The stage is out of storage space."})
+                    return await ws.close()
+                s = current = Session(name)
+                reset_feed(s)
+            s.ws_connected = True
+            s.ws = ws
+            s.start_ffmpeg()
+        await ws.send_json({"ok": True, "token": s.token, "session_id": s.id,
+                            "started": s.started, "target": TARGET_SECONDS})
+        broadcast({"id": 0, "t": now(), "type": "session", "text": json.dumps(status_dict())}, keep=False)
+        print(f"== {s.name} is live ({s.id}).")
+
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes"):
+                await run_in_threadpool(s.write, msg["bytes"])
+            elif msg.get("text"):
+                if json.loads(msg["text"]).get("type") == "stop":
+                    s.ws_connected = False
+                    await run_in_threadpool(s.stop_ffmpeg)
+                    await end_session(reason="streamer stopped")
+                    s = None
+                    break
+    except (WebSocketDisconnect, asyncio.TimeoutError, json.JSONDecodeError):
+        pass
+    except Exception as e:
+        print("!! ingest error:", e)
+    finally:
+        if s is not None and s.ws is ws:
+            s.ws = None
+        if s is not None and current is s:
+            s.ws_connected = False
+            await run_in_threadpool(s.stop_ffmpeg)
+            s.state = "grace"
+            s.grace_until = now() + GRACE_SECONDS
+            broadcast({"id": 0, "t": now(), "type": "session", "text": json.dumps(status_dict())}, keep=False)
+            print(f"== {s.name} dropped - waiting {GRACE_SECONDS}s for reconnect.")
+
+
+# ---------- live + recorded video
+
+def parse_playlist(text):
+    header, entries, pending, target = [], [], [], 4
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-TARGETDURATION"):
+            target = line.split(":", 1)[1]
+        elif line.startswith("#EXTINF") or line == "#EXT-X-DISCONTINUITY":
+            pending.append(line)
+        elif not line.startswith("#"):
+            entries.append((pending, line))
+            pending = []
+    return target, entries
+
+
+def live_playlist(s: Session, window=8):
+    path = s.dir / "index.m3u8"
+    if not path.exists():
+        return None
+    target, entries = parse_playlist(path.read_text(encoding="utf-8", errors="replace"))
+    if not entries:
+        return None
+    start = max(0, len(entries) - window)
+    disc_before = sum(1 for tags, _ in entries[:start] if "#EXT-X-DISCONTINUITY" in tags)
+    out = ["#EXTM3U", "#EXT-X-VERSION:6", f"#EXT-X-TARGETDURATION:{target}",
+           f"#EXT-X-MEDIA-SEQUENCE:{start}", f"#EXT-X-DISCONTINUITY-SEQUENCE:{disc_before}",
+           "#EXT-X-INDEPENDENT-SEGMENTS"]
+    for tags, uri in entries[start:]:
+        out.extend(tags)
+        out.append(uri)
+    return "\n".join(out) + "\n"
+
+
+NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+@app.get("/live/index.m3u8")
+async def live_index():
+    s = current
+    text = live_playlist(s) if s else None
+    if not text:
+        return Response("offline", status_code=404, headers=NO_CACHE)
+    return Response(text, media_type="application/vnd.apple.mpegurl", headers=NO_CACHE)
+
+
+@app.get("/live/{name}")
+async def live_segment(name: str):
+    s = current
+    if not s or not SEG_RE.match(name) or not (s.dir / name).exists():
+        return Response(status_code=404)
+    return FileResponse(s.dir / name, media_type="video/mp2t",
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
+def past_ids():
+    return {m["id"] for m in load_past()}
+
+
+@app.get("/vod/{sid}/index.m3u8")
+async def vod_index(sid: str):
+    if not ID_RE.match(sid) or sid not in past_ids():
+        return Response(status_code=404)
+    path = SESSIONS / sid / "index.m3u8"
+    if not path.exists():
+        return Response(status_code=404)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if "#EXT-X-ENDLIST" not in text:
+        text = text.rstrip() + "\n#EXT-X-ENDLIST\n"
+    text = text.replace("#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-PLAYLIST-TYPE:VOD")
+    return Response(text, media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/vod/{sid}/{name}")
+async def vod_segment(sid: str, name: str):
+    if not ID_RE.match(sid) or not SEG_RE.match(name) or sid not in past_ids():
+        return Response(status_code=404)
+    path = SESSIONS / sid / name
+    if not path.exists():
+        return Response(status_code=404)
+    return FileResponse(path, media_type="video/mp2t", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/past")
+async def past():
+    return load_past()
+
+
+# ---------- live transcript feed
+
+FEED_TYPES = {"caption", "question", "ghost", "marker", "status"}
+feed_history = deque(maxlen=400)
+feed_seq = 0
+subscribers = set()
+
+
+def reset_feed(s: Session):
+    global feed_seq
+    feed_history.clear()
+    feed_seq = 0
+
+
+def broadcast(event, keep=True):
+    if keep:
+        feed_history.append(event)
+    for q in list(subscribers):
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+
+@app.post("/feed")
+async def feed_post(request: Request):
+    global feed_seq
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    if not s or not secrets.compare_digest(tok, s.token):
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    kind, text = str(data.get("type", "")), str(data.get("text", "")).strip()[:600]
+    if kind not in FEED_TYPES or not text:
+        return JSONResponse({"error": "bad event"}, status_code=400)
+    feed_seq += 1
+    event = {"id": feed_seq, "t": now(), "type": kind, "text": text}
+    broadcast(event)
+    try:
+        with open(s.dir / "transcript.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print("!! transcript write failed:", e)
+    return {"ok": True}
+
+
+def sse(event):
+    data = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    return (f"id: {event['id']}\n" + data) if event.get("id") else data
+
+
+def viewers_event():
+    return {"id": 0, "t": now(), "type": "viewers", "text": str(len(subscribers))}
+
+
+@app.get("/feed/events")
+async def feed_events(request: Request):
+    try:
+        last_id = int(request.headers.get("last-event-id") or 0)
+    except ValueError:
+        last_id = 0
+
+    async def gen():
+        q = asyncio.Queue(maxsize=200)
+        subscribers.add(q)
+        broadcast(viewers_event(), keep=False)
+        try:
+            yield "retry: 3000\n\n"
+            yield sse({"id": 0, "t": now(), "type": "session", "text": json.dumps(status_dict())})
+            backlog = [e for e in feed_history if e["id"] > last_id] if last_id else list(feed_history)[-60:]
+            for e in backlog:
+                yield sse(e)
+            while True:
+                try:
+                    yield sse(await asyncio.wait_for(q.get(), timeout=15))
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            subscribers.discard(q)
+            broadcast(viewers_event(), keep=False)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- reports
+
+last_report = {}
+
+
+@app.post("/report")
+async def report(request: Request):
+    ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+    if now() - last_report.get(ip, 0) < 60:
+        return JSONResponse({"error": "Please wait a minute between reports."}, status_code=429)
+    last_report[ip] = now()
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    s = current
+    entry = {"t": iso(now()), "session_id": s.id if s else data.get("session_id"),
+             "streamer": s.name if s else None, "reason": str(data.get("reason", ""))[:500]}
+    with open(REPORTS_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    print(f"!! REPORT: {entry}")
+    return {"ok": True}
+
+
+# ---------- admin (needs the key in admin-key.txt)
+
+def is_admin(request: Request):
+    return secrets.compare_digest(request.headers.get("x-admin-key", ""), ADMIN_KEY)
+
+
+@app.get("/admin/info")
+async def admin_info(request: Request):
+    if not is_admin(request):
+        return JSONResponse({"error": "wrong key"}, status_code=403)
+    reports = []
+    if REPORTS_FILE.exists():
+        reports = [json.loads(l) for l in REPORTS_FILE.read_text(encoding="utf-8").splitlines()[-50:] if l.strip()]
+    du = shutil.disk_usage(DATA)
+    return {"status": status_dict(), "reports": list(reversed(reports)), "past": load_past(),
+            "free_gb": round(du.free / 1e9, 1), "github": bool(GITHUB_TOKEN)}
+
+
+@app.post("/admin/kill")
+async def admin_kill(request: Request):
+    if not is_admin(request):
+        return JSONResponse({"error": "wrong key"}, status_code=403)
+    if not current:
+        return {"ok": True, "note": "nobody is live"}
+    await end_session(force_delete=True, reason="ended by admin")
+    return {"ok": True}
+
+
+@app.post("/admin/delete/{sid}")
+async def admin_delete(sid: str, request: Request):
+    if not is_admin(request):
+        return JSONResponse({"error": "wrong key"}, status_code=403)
+    if not ID_RE.match(sid):
+        return JSONResponse({"error": "bad id"}, status_code=400)
+    items = load_past()
+    if sid not in {m["id"] for m in items}:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    save_past([m for m in items if m["id"] != sid])
+    await run_in_threadpool(remove_dir, SESSIONS / sid)
+
+    def unpublish():
+        publish_past()
+        gh_delete(f"transcripts/{sid}.jsonl", f"LiveChallenge: remove {sid}")
+    publish_async(unpublish)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- tunnel + launcher
+
+PUBLIC_URL = None
+children = []
+
+
+def publish_live_config(src):
+    body = {"src": src, "updated": iso(now())}
+    if gh_put("live-config.json", json.dumps(body, indent=2).encode(), "LiveChallenge: stage address"):
+        print("   (site updated with the new stage address - give GitHub a minute)")
+
+
+def on_tunnel_line(line):
+    global PUBLIC_URL
+    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+    if m and not PUBLIC_URL:
+        PUBLIC_URL = m.group(0)
+        print("\n" + "=" * 70)
+        print(f"  STAGE ONLINE: {PUBLIC_URL}")
+        print(f"  Watch:   {CFG['site_url']}/live.html")
+        print(f"  Go live: {CFG['site_url']}/golive.html")
+        print(f"  Admin:   {CFG['site_url']}/admin.html   (key in admin-key.txt)")
+        if not GITHUB_TOKEN:
+            print(f"  No github-token.txt - the site won't find the stage by itself.")
+            print(f"  Use this link instead: {CFG['site_url']}/live.html?src={PUBLIC_URL}")
+        print("=" * 70 + "\n")
+        publish_async(publish_live_config, PUBLIC_URL)
+
+
+def start_tunnel():
+    exe = STAGE / "cloudflared.exe"
+    if not exe.exists():
+        exe = shutil.which("cloudflared")
+        if not exe:
+            print("!! cloudflared.exe not found - the stage is only reachable on this laptop.")
+            return
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        p = subprocess.Popen([str(exe), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
+    except OSError as e:
+        print("!! Could not start cloudflared:", e)
+        return
+    children.append(p)
+
+    def pump():
+        for raw in iter(p.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            on_tunnel_line(line)
+            if " ERR " in line:
+                print("[tunnel]", line)
+    threading.Thread(target=pump, daemon=True).start()
+
+
+def shutdown():
+    if current:
+        finalize_blocking(current)
+    if PUBLIC_URL and GITHUB_TOKEN:
+        gh_put("live-config.json", json.dumps({"src": None, "updated": iso(now())}).encode(),
+               "LiveChallenge: stage offline")
+    for p in children:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+def main():
+    import uvicorn
+    print(f"LiveChallenge stage - recordings in {DATA}")
+    print(f"Keep rule: {TARGET_SECONDS/3600:g} h   Reconnect grace: {GRACE_SECONDS}s   ffmpeg: {FFMPEG}")
+    recover_unfinished()
+    if "--no-tunnel" not in sys.argv:
+        start_tunnel()
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning", ws_max_size=8 * 1024 * 1024)
+    finally:
+        shutdown()
+
+
+if __name__ == "__main__":
+    main()
