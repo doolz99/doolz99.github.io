@@ -664,6 +664,7 @@ async def pictures_from_text(s, text):
         for q in re.split(r"\b(?:show me|show us|picture of|pull up|image of)\b|[.,!?]", m.group(1), flags=re.I):
             q = re.sub(r"^(?:a|an|the|some|me)\s+", "", q.strip(), flags=re.I)
             q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip()
+            q = re.sub(r"(\s+(?:and|then|please|now|for me|for us|real quick|quickly))+$", "", q, flags=re.I).strip()
             if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
                 asks.append(q)
     for q in asks[:2]:
