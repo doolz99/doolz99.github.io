@@ -1058,8 +1058,23 @@ def shutdown():
             pass
 
 
+def port_in_use(port):
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+            return False
+        except OSError:
+            return True
+
+
 def main():
     import uvicorn
+    if port_in_use(PORT):
+        print("\nThe stage is ALREADY RUNNING in another window (check the taskbar for a minimised one).")
+        print("Only one copy can run at a time - you can close this window.\n")
+        while True:            # wait here instead of restarting over and over
+            time.sleep(3600)
     print(f"LiveChallenge stage - recordings in {DATA}")
     print(f"Keep rule: {TARGET_SECONDS/3600:g} h   Reconnect grace: {GRACE_SECONDS}s   ffmpeg: {FFMPEG}")
     recover_unfinished()
