@@ -658,6 +658,7 @@ function onImage(info) {           // a 'show me' picture: lands big on the pile
 const pile = [];                                                  // bottom first: {url, img, label, size, x, y, rot, born}
 const PILE_MAX = 30;
 let pileCredit = null, pileHasGif = false;
+const PILE_OPACITY = 0.6;                                          // 1 = solid pictures, lower = more see-through
 function onPile(p) {
   if (onBreak) return;
   const CH = MID_B - TOP;
@@ -696,11 +697,9 @@ function drawPile(t, wash) {
     const w = e.size * Math.sqrt(asp), h = e.size / Math.sqrt(asp);
     ctx.save();                                                   // no animation: it's just there
     ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot);
-    ctx.shadowColor = "rgba(0,0,0,0.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
+    // see-through, so everything layers into each other; older layers fade further
+    ctx.globalAlpha = PILE_OPACITY * Math.max(0.3, 1 - (n - 1 - i) * 0.035);
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
-    ctx.shadowColor = "transparent";
-    const dark = Math.min(0.6, (n - 1 - i) * 0.035);              // older layers sink into the dark
-    if (dark > 0) { ctx.fillStyle = `rgba(0,0,0,${dark})`; ctx.fillRect(-w / 2, -h / 2, w, h); }
     ctx.restore();
   });
   if (wash > 0 && n) { ctx.fillStyle = `rgba(255,255,255,${wash * 0.7})`; ctx.fillRect(0, TOP, CAM_W, MID_B - TOP); }
