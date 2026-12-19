@@ -1,0 +1,195 @@
+# LiveChallenge stage installer (Windows).
+# Run on the laptop: press Win+R, paste this, press Enter:
+#   powershell -NoExit -ExecutionPolicy Bypass -c "irm https://doolz99.github.io/stage/install.txt | iex"
+# Safe to run again any time (it skips what's already done).
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$Site = "https://doolz99.github.io"
+$Repo = "doolz99/doolz99.github.io"
+$Dir  = "C:\LiveChallenge"
+
+function Say($t)  { Write-Host ""; Write-Host $t -ForegroundColor Cyan }
+function Ok($t)   { Write-Host "  OK  $t" -ForegroundColor Green }
+function Note($t) { Write-Host "      $t" -ForegroundColor Gray }
+function YesNo($q) { $a = Read-Host "$q (Y/n)"; return -not ($a -match '^\s*n') }
+
+Write-Host "==============================================" -ForegroundColor Yellow
+Write-Host "  LiveChallenge stage setup" -ForegroundColor Yellow
+Write-Host "==============================================" -ForegroundColor Yellow
+New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+Set-Location $Dir
+
+# ------------------------------------------------------------ 1. Python
+Say "1/6  Python"
+function Find-Python {
+    foreach ($c in @("py", "python")) {
+        if (Get-Command $c -ErrorAction SilentlyContinue) {
+            try {
+                $exe = cmd /c "$c -c ""import sys; print(sys.executable) if sys.version_info >= (3, 9) else None"" 2>nul"
+                if ($exe -and (Test-Path "$exe")) { return "$exe".Trim() }
+            } catch {}
+        }
+    }
+    $base = Join-Path $env:LOCALAPPDATA "Programs\Python"
+    if (Test-Path $base) {
+        $exe = Get-ChildItem $base -Recurse -Filter python.exe -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($exe) { return $exe.FullName }
+    }
+    return $null
+}
+$Py = Find-Python
+if (-not $Py) {
+    Note "Installing Python (a couple of minutes)..."
+    $done = $false
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        try {
+            $ErrorActionPreference = "Continue"
+            winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+            $ErrorActionPreference = "Stop"
+            $done = [bool](Find-Python)
+        } catch {}
+    }
+    if (-not $done) {
+        $inst = Join-Path $env:TEMP "python-installer.exe"
+        Invoke-WebRequest "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $inst -UseBasicParsing
+        Start-Process $inst -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0" -Wait
+    }
+    $Py = Find-Python
+    if (-not $Py) { throw "Python didn't install. Install it from python.org (tick 'Add to PATH') and run this again." }
+}
+Ok "Python: $Py"
+Note "Installing the server parts..."
+$ErrorActionPreference = "Continue"
+& $Py -m pip install --quiet --disable-pip-version-check --upgrade fastapi "uvicorn[standard]" 2>&1 | Out-Host
+$pipOk = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = "Stop"
+if (-not $pipOk) { throw "Installing the server parts failed (see the message above)." }
+Ok "Server parts installed"
+
+# ------------------------------------------------------------ 2. Stage files
+Say "2/6  Stage program"
+Invoke-WebRequest "$Site/stage/stage_server.py" -OutFile "$Dir\stage_server.py" -UseBasicParsing
+Ok "stage_server.py"
+
+if (-not (Test-Path "$Dir\cloudflared.exe")) {
+    Note "Downloading cloudflared (the free tunnel)..."
+    Invoke-WebRequest "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "$Dir\cloudflared.exe" -UseBasicParsing
+}
+Ok "cloudflared.exe"
+
+if (-not (Test-Path "$Dir\ffmpeg.exe")) {
+    Note "Downloading ffmpeg (about 100 MB)..."
+    $zip = Join-Path $env:TEMP "ffmpeg.zip"; $tmp = Join-Path $env:TEMP "ffmpeg-unzip"
+    Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip -UseBasicParsing
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Archive $zip -DestinationPath $tmp -Force
+    $ff = Get-ChildItem $tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+    Copy-Item $ff.FullName "$Dir\ffmpeg.exe"
+    Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+Ok "ffmpeg.exe"
+
+# ------------------------------------------------------------ 3. Where recordings go
+Say "3/6  Where to keep recordings (about 9 GB per finished 24-hour run)"
+$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 20GB } | Sort-Object Free -Descending
+$best = ($drives | Where-Object { $_.Name -ne "C" } | Select-Object -First 1)
+if (-not $best) { $best = $drives | Select-Object -First 1 }
+$bestName = "C"; if ($best) { $bestName = $best.Name }
+foreach ($d in $drives) {
+    $label = (Get-Volume -DriveLetter $d.Name -ErrorAction SilentlyContinue).FileSystemLabel
+    Note ("{0}:  {1,6:N0} GB free   {2}" -f $d.Name, ($d.Free / 1GB), $label)
+}
+$letter = Read-Host "Drive letter for recordings [$bestName]"
+if ([string]::IsNullOrWhiteSpace($letter)) { $letter = $bestName }
+$letter = $letter.Trim().TrimEnd(':').ToUpper()
+$dataDir = "${letter}:\LiveChallenge"
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+$cfgPath = "$Dir\stage-config.json"
+$cfg = @{}
+if (Test-Path $cfgPath) { (Get-Content $cfgPath -Raw | ConvertFrom-Json).psobject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } }
+$cfg["data_dir"] = $dataDir
+$cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding ASCII
+Ok "Recordings go to $dataDir"
+
+# ------------------------------------------------------------ 4. GitHub token
+Say "4/6  Connect to your website (so it always finds the stage)"
+$tokenPath = "$Dir\github-token.txt"
+$haveToken = $false
+if (Test-Path $tokenPath) {
+    try {
+        $t = (Get-Content $tokenPath -Raw).Trim()
+        $r = Invoke-RestMethod "https://api.github.com/repos/$Repo" -Headers @{ Authorization = "Bearer $t"; "User-Agent" = "livechallenge" }
+        if ($r.permissions.push) { $haveToken = $true; Ok "Already connected" }
+    } catch {}
+}
+if (-not $haveToken) {
+    Note "A GitHub page will open with everything filled in. Do two things there:"
+    Note "  1. Under 'Repository access' choose 'Only select repositories' -> doolz99.github.io"
+    Note "  2. Click 'Generate token' at the bottom, then copy the token."
+    $url = "https://github.com/settings/personal-access-tokens/new?name=livechallenge-stage&description=LiveChallenge+stage+laptop&target_name=doolz99&expires_in=365&contents=write"
+    Start-Process $url
+    while ($true) {
+        $t = Read-Host "Paste the token here (or press Enter to skip)"
+        if ([string]::IsNullOrWhiteSpace($t)) { Note "Skipped - you'll need to share the long link the stage prints."; break }
+        $t = $t.Trim()
+        try {
+            $r = Invoke-RestMethod "https://api.github.com/repos/$Repo" -Headers @{ Authorization = "Bearer $t"; "User-Agent" = "livechallenge" }
+            if ($r.permissions.push) { Set-Content $tokenPath $t -Encoding ASCII -NoNewline; Ok "Connected"; break }
+            Write-Host "  That token can't edit doolz99.github.io - check step 1 and 'Contents: Read and write'." -ForegroundColor Red
+        } catch {
+            Write-Host "  That token didn't work - copy it again (it starts with github_pat_)." -ForegroundColor Red
+        }
+    }
+}
+
+# ------------------------------------------------------------ 5. Keep the laptop awake + start with Windows
+Say "5/6  Laptop settings"
+if (YesNo "Stop this laptop sleeping (and ignore closing the lid) while it's plugged in?") {
+    $ErrorActionPreference = "Continue"
+    cmd /c "powercfg /change standby-timeout-ac 0 >nul 2>&1"
+    cmd /c "powercfg /change hibernate-timeout-ac 0 >nul 2>&1"
+    cmd /c "powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0 >nul 2>&1"
+    cmd /c "powercfg /setactive SCHEME_CURRENT >nul 2>&1"
+    $ErrorActionPreference = "Stop"
+    Ok "Won't sleep while plugged in"
+    Note "(If it still sleeps: Settings -> System -> Power -> Screen and sleep -> Never.)"
+}
+
+$bat = @"
+@echo off
+cd /d "%~dp0"
+title LiveChallenge stage - close this window to take the stage offline
+:run
+echo Checking for updates...
+powershell -NoProfile -Command "try { `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '$Site/stage/stage_server.py' -OutFile 'stage_server.new' -UseBasicParsing; if ((Get-Item 'stage_server.new').Length -gt 10000) { Move-Item -Force 'stage_server.new' 'stage_server.py'; 'Up to date.' } } catch { 'Update check failed - using the current version.' }"
+"$Py" stage_server.py
+echo.
+echo The stage stopped. Restarting in 10 seconds - close this window to keep it off.
+timeout /t 10 >nul
+goto run
+"@
+Set-Content "$Dir\start-stage.bat" $bat -Encoding ASCII
+
+$shell = New-Object -ComObject WScript.Shell
+$desk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Desktop")) "LiveChallenge stage.lnk"))
+$desk.TargetPath = "$Dir\start-stage.bat"; $desk.WorkingDirectory = $Dir; $desk.Save()
+Ok "Desktop shortcut: LiveChallenge stage"
+if (YesNo "Start the stage automatically when the laptop turns on?") {
+    $st = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Startup")) "LiveChallenge stage.lnk"))
+    $st.TargetPath = "$Dir\start-stage.bat"; $st.WorkingDirectory = $Dir; $st.WindowStyle = 7; $st.Save()
+    Ok "Starts with Windows"
+}
+
+# ------------------------------------------------------------ 6. Go
+Say "6/6  Starting the stage"
+Start-Process "$Dir\start-stage.bat" -WorkingDirectory $Dir
+Note "A new window opens. When it says STAGE ONLINE, you're live-ready:"
+Note "  Watch:   $Site/live.html"
+Note "  Go live: $Site/golive.html"
+Note "  Admin:   $Site/admin.html  (password is in $Dir\admin-key.txt)"
+Write-Host ""
+Write-Host "Done. You can close this window." -ForegroundColor Yellow
