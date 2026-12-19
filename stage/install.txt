@@ -63,7 +63,7 @@ if (-not $Py) {
 Ok "Python: $Py"
 Note "Installing the server parts..."
 $ErrorActionPreference = "Continue"
-cmd /c """$Py"" -m pip install --quiet --disable-pip-version-check --no-warn-script-location --upgrade fastapi ""uvicorn[standard]"" 2>&1"
+& $Py -m pip install --quiet --disable-pip-version-check --no-warn-script-location --upgrade fastapi "uvicorn[standard]" 2>&1 | Out-Host
 $pipOk = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = "Stop"
 if (-not $pipOk) { throw "Installing the server parts failed (see the message above)." }
