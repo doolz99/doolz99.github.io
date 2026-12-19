@@ -325,11 +325,23 @@ function frame() {
     ctx.drawImage(cam, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s); ctx.restore();
   }
 
+  // Plain style, same as the site pages: default serif font, black text on white, centred.
+  const F = px => `${px}px "Times New Roman", Times, serif`;
+  function box(lines, cy, px, padX = 14, padY = 8) {
+    ctx.font = F(px);
+    const lh = Math.round(px * 1.25), w = Math.max(...lines.map(l => ctx.measureText(l).width)) + padX * 2;
+    const h = lines.length * lh + padY * 2, x = (W - w) / 2, y = cy - h / 2;
+    ctx.fillStyle = "#fff"; ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    lines.forEach((l, k) => ctx.fillText(l, W / 2, y + padY + lh * k + lh / 2));
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  }
+
   if (onBreak) {
-    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.font = "bold 40px system-ui";
-    ctx.fillText("BREAK", W / 2, H / 2 - 10);
-    ctx.font = "20px system-ui"; ctx.fillStyle = "#aaa";
-    ctx.fillText(`back soon · ${fmt(nowS - breakStart)}`, W / 2, H / 2 + 26);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#000"; ctx.textAlign = "center";
+    ctx.font = F(44); ctx.fillText("Break", W / 2, H / 2 - 8);
+    ctx.font = F(24); ctx.fillText(`back soon, ${fmt(nowS - breakStart)}`, W / 2, H / 2 + 30);
     ctx.textAlign = "left";
   } else {
     // red fill
@@ -338,57 +350,36 @@ function frame() {
       ctx.fillStyle = flash ? "rgba(180,0,0,0.55)" : "rgba(180,0,0,0.3)";
       ctx.fillRect(0, H - ratio * H, W, ratio * H);
     }
-    // ghosts
+    // ghosts: old lines drifting back
     for (let i = ghosts.length - 1; i >= 0; i--) {
       const g = ghosts[i], age = t - g.born;
       if (age > g.life + 2500) { ghosts.splice(i, 1); continue; }
       const a = age < 2500 ? age / 2500 : age > g.life ? 1 - (age - g.life) / 2500 : 1;
-      ctx.globalAlpha = 0.26 * Math.max(0, a); ctx.fillStyle = "#fff"; ctx.font = `${g.size}px system-ui`;
-      wrap(g.text, W * 0.4).forEach((l, k) => ctx.fillText(l, g.x, g.y + k * g.size * 1.2));
+      ctx.globalAlpha = 0.4 * Math.max(0, a); ctx.fillStyle = "#fff"; ctx.font = F(g.size + 4);
+      wrap(g.text, W * 0.4).forEach((l, k) => ctx.fillText(l, g.x, g.y + k * (g.size + 4) * 1.2));
       ctx.globalAlpha = 1;
     }
   }
 
-  // top-left: silence + run clock
-  ctx.shadowColor = "#000"; ctx.shadowBlur = 6;
-  ctx.font = "bold 26px system-ui";
-  ctx.fillStyle = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
-  ctx.fillText(`Silence: ${elapsed.toFixed(1)}s`, 14, 34);
-  ctx.font = "16px system-ui"; ctx.fillStyle = "#ddd";
+  // top line: silence, run clock, name, viewers
   const runT = started ? nowS - started : 0;
   const hourNow = Math.floor(runT / 3600);
-  ctx.fillText(started ? (runT >= TARGET ? `24 HOURS COMPLETE · ${fmt(runT)}` : `Hour ${hourNow + 1} of 24 · ${fmt(runT)}`) : "Not live", 14, 58);
-  ctx.fillStyle = "#0ff"; ctx.fillText(onBreak ? "BREAK" : speaking ? "SPEAKING" : "SILENT", 14, 80);
-  // top-right: live + name
-  ctx.textAlign = "right"; ctx.font = "bold 15px system-ui";
-  ctx.fillStyle = live ? "#f33" : "#888"; ctx.fillText(live ? `● LIVE  ${name}` : name, W - 14, 26);
-  if (live) { ctx.font = "13px system-ui"; ctx.fillStyle = "#bbb"; ctx.fillText(`${viewers} reading`, W - 14, 44); }
-  ctx.textAlign = "left"; ctx.shadowBlur = 0;
+  const runText = !started ? "not live" : runT >= TARGET ? `24 hours complete, ${fmt(runT)}` : `hour ${hourNow + 1} of 24, ${fmt(runT)}`;
+  const top = [`silence ${elapsed.toFixed(1)}s`, runText, onBreak ? "break" : speaking ? "speaking" : "silent", name]
+    .concat(live ? [`${viewers} watching`] : []).join(" | ");
+  box([top], 24, 20);
 
-  // question box
+  // question
   if (question && !onBreak) {
     const age = t - questionAt, a = age > 25000 ? Math.max(0, 1 - (age - 25000) / 1500) : 1;
-    if (a > 0) {
-      ctx.globalAlpha = a; ctx.font = "24px system-ui";
-      const lines = wrap(question, W * 0.72), lh = 30, bh = lines.length * lh + 28, bw = W * 0.78, bx = (W - bw) / 2, by = H * 0.36 - bh / 2;
-      ctx.fillStyle = "rgba(0,0,0,0.85)"; ctx.fillRect(bx, by, bw, bh);
-      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
-      lines.forEach((l, k) => ctx.fillText(l, W / 2, by + 34 + k * lh));
-      ctx.textAlign = "left"; ctx.globalAlpha = 1;
-    } else question = "";
+    if (a > 0) { ctx.globalAlpha = a; ctx.font = F(30); box(wrap(question, W * 0.78), H * 0.36, 30, 18, 12); ctx.globalAlpha = 1; }
+    else question = "";
   }
 
-  // subtitles
+  // captions
   if (subText && !onBreak) {
     const age = t - subShownAt, a = age < 300 ? age / 300 : age > 4500 ? Math.max(0, 1 - (age - 4500) / 600) : 1;
-    if (a > 0) {
-      ctx.globalAlpha = a; ctx.font = "22px system-ui";
-      const lines = wrap(subText, W - 60).slice(-2), lh = 28, bh = lines.length * lh + 16;
-      ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, H - bh - 10, W, bh);
-      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
-      lines.forEach((l, k) => ctx.fillText(l, W / 2, H - bh + 14 + k * lh));
-      ctx.textAlign = "left"; ctx.globalAlpha = 1;
-    }
+    if (a > 0) { ctx.globalAlpha = a; ctx.font = F(26); const ls = wrap(subText, W - 80).slice(-2); box(ls, H - 20 - ls.length * 16, 26); ctx.globalAlpha = 1; }
   }
 
   // sounds + markers
