@@ -654,13 +654,18 @@ async def on_server_caption(text):
             return
     add_feed_event(s, "caption", text)
     await tell_streamer({"caption": text})
+    await pictures_from_text(s, text)
+
+
+async def pictures_from_text(s, text):
+    """'show me ...' requests first, otherwise everything picturable in what was said."""
     asks = []
     for m in SHOW_ME.finditer(text):                   # "show me X show me Y" -> X, Y (each just once)
-        q = re.split(r"\b(?:show me|show us|picture of|pull up|image of)\b|[.,!?]", m.group(1), flags=re.I)[0].strip()
-        q = re.sub(r"^(?:a|an|the|some|me)\s+", "", q, flags=re.I)
-        q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip() or q
-        if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
-            asks.append(q)
+        for q in re.split(r"\b(?:show me|show us|picture of|pull up|image of)\b|[.,!?]", m.group(1), flags=re.I):
+            q = re.sub(r"^(?:a|an|the|some|me)\s+", "", q.strip(), flags=re.I)
+            q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip()
+            if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
+                asks.append(q)
     for q in asks[:2]:
         asyncio.create_task(show_requested(s, q))
     if not asks:
@@ -702,7 +707,16 @@ pic_lock = threading.Lock()
 pic_cache = {}
 
 
-backoff = {"until": 0.0, "secs": 0}      # a picture site said "too many requests": everyone waits
+HOST_BACKOFF = {}                        # host -> {"until", "secs"}: that site said "too many requests"
+WIKI_HOSTS = ("en.wikipedia.org", "commons.wikimedia.org", "upload.wikimedia.org")
+
+
+def paused_for(host):
+    return max(0.0, HOST_BACKOFF.get(host, {}).get("until", 0) - now())
+
+
+def wiki_paused():
+    return max(paused_for(h) for h in WIKI_HOSTS)
 
 
 class TooMany(Exception):
@@ -711,14 +725,14 @@ class TooMany(Exception):
 
 def http_get(url, timeout=20, limit=6_000_000):
     host = urllib.parse.urlparse(url).netloc
-    wait = backoff["until"] - now()
-    if wait > 0 and ("wiki" in host or "openverse" in host):
-        raise TooMany(f"waiting {int(wait)}s more (picture sites asked us to slow down)")
+    wait = paused_for(host)
+    if wait > 0:
+        raise TooMany(f"{host}: waiting {int(wait)}s more")
     req = urllib.request.Request(url, headers={
         "User-Agent": "LiveChallenge/1.1 (https://doolz99.github.io/live.html; stream picture pile) python-urllib"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            backoff["secs"] = 0
+            HOST_BACKOFF.pop(host, None)
             return r.read(limit), r.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
         if e.code == 429:
@@ -726,9 +740,10 @@ def http_get(url, timeout=20, limit=6_000_000):
                 after = int(e.headers.get("Retry-After") or 0)
             except ValueError:
                 after = 0
-            backoff["secs"] = min(900, max(after, backoff["secs"] * 2 or 60))
-            backoff["until"] = now() + backoff["secs"]
-            print(f"!! {host} says too many requests - pausing picture lookups for {backoff['secs']}s")
+            b = HOST_BACKOFF.setdefault(host, {"secs": 0, "until": 0})
+            b["secs"] = min(600 if "wiki" in host else 1800, max(min(after, 600), b["secs"] * 2 or 60))
+            b["until"] = now() + b["secs"]
+            print(f"!! {host} says too many requests - not asking it again for {b['secs']}s (other sites carry on)")
             raise TooMany(str(e))
         raise
 
@@ -754,7 +769,7 @@ def find_picture(query):
     if q.lower() in pic_cache:
         return pic_cache[q.lower()]
     with pic_lock:
-        res = openverse_picture(q) or commons_picture(q)
+        res = commons_picture(q) or openverse_picture(q)
     print(f"== picture: '{q}' -> " + (f"found ({res['creator']}, {res['license']})" if res else "nothing found"))
     if res:
         pic_cache[q.lower()] = res
@@ -801,6 +816,8 @@ def commons_picture(q):
 
 
 def openverse_picture(q):
+    if paused_for("api.openverse.org"):
+        return None
     try:
         data, _ = http_get(OPENVERSE + "?" + urllib.parse.urlencode({"q": q, "page_size": 8, "mature": "false"}))
         results = json.loads(data).get("results", [])
@@ -884,15 +901,14 @@ async def show_requested(s, query):
         await tell_streamer({"notice": f"Not showing: {query}"})
         return
     await tell_streamer({"notice": f"Looking for a picture of: {query}..."})
-    if not hasattr(s, "pile_counts"):
-        await on_mentions(s, "")
+    pile_ready(s)
     query = re.sub(r"\b(poster|picture|photo|image|pic)s?\b", "", query, flags=re.I).strip() or query
     found = [m for m in mentions(query) if m[0] == "name"] or [("thing", query.lower(), query)]
     for kind, label, search in found[:2]:
         search = "?" + search
         key = f"{kind}:{label.lower()}"
         s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
-        await s.pile_queue.put((kind, label, search, key, True))
+        s.pile_urgent.append((kind, label, search, key, True))
 
 
 # ---------------------------------------------------------------- the picture pile
@@ -1036,7 +1052,7 @@ def mentions(text):
             sentence_start = i == 0 or re.search(r"[.!?]\s*$", text[:pos])
             # a lone capitalised word starting a sentence only counts if it isn't an everyday word
             ok = (j > i or not sentence_start or (w.lower() not in COMMON and w.lower() not in WORDS)) \
-                and not (j == i and w.lower() in VERY_COMMON)
+                and not (j == i and (w.lower() in VERY_COMMON or w.lower() in WORDS))   # 'Book' -> the thing, below
             if ok and len(span) > 2 and not BLOCKED_WORDS.search(span):
                 nxt = toks[j + 1][0].lower() if j + 1 < len(toks) else ""
                 out.append(("name", span, span + ("|" + MEDIA_HINT[nxt] if nxt in MEDIA_HINT else "")))
@@ -1063,7 +1079,7 @@ def mentions(text):
                 and not (w.endswith("s") and w[:-1] in COMMON) and not re.search(r"(ing|ly|ed)$", w) \
                 and not BLOCKED_WORDS.search(w):
             nxt = toks[i + 1][0].lower() if i + 1 < len(toks) else ""
-            out.append(("name", w, w + ("|" + MEDIA_HINT[nxt] if nxt in MEDIA_HINT else "")))   # rare word: try Wikipedia
+            out.append(("name", w, w + "|" + MEDIA_HINT.get(nxt, "-")))   # rare word: Wikipedia only, no map search
         i += 1
     seen, uniq = set(), []
     for m in out:
@@ -1276,6 +1292,7 @@ def lib_lookup(kind, label, search):
                         pics = [t] if t else []
                     kind_found = "place" if pics else kind
                 else:
+                    hint = "" if hint == "-" else hint
                     p = (wiki_picture(f"{search} ({hint})", label) if hint else None) or wiki_picture(search, label) \
                         or (asked and wiki_picture(f"{search} {hint}".strip(), label, search=True))
                     pics = [p] if p else []
@@ -1290,10 +1307,16 @@ def lib_lookup(kind, label, search):
         return entry if pics else None
 
 
-async def on_mentions(s, text, big=False):
+def pile_ready(s):
     if not hasattr(s, "pile_counts"):
-        s.pile_counts, s.pile_files, s.pile_queue = {}, {}, asyncio.Queue()
-        asyncio.create_task(pile_worker(s))
+        s.pile_counts, s.pile_files, s.pile_queue, s.pile_urgent = {}, {}, asyncio.Queue(), []
+    t = getattr(s, "pile_task", None)
+    if t is None or t.done():                           # (re)start the worker if it isn't running
+        s.pile_task = asyncio.create_task(pile_worker(s))
+
+
+async def on_mentions(s, text, big=False):
+    pile_ready(s)
     for kind, label, search in mentions(text):
         key = f"{kind}:{label.lower()}"
         s.pile_counts[key] = s.pile_counts.get(key, 0) + 1
@@ -1306,14 +1329,32 @@ async def on_mentions(s, text, big=False):
 
 
 async def pile_worker(s):
+    paused_said = 0
     while current is s:
         try:
-            kind, label, search, key, big = await asyncio.wait_for(s.pile_queue.get(), 5)
-        except asyncio.TimeoutError:
-            continue
+            if s.pile_urgent:                              # 'show me' goes before everything else
+                kind, label, search, key, big = s.pile_urgent.pop(0)
+            else:
+                try:
+                    kind, label, search, key, big = await asyncio.wait_for(s.pile_queue.get(), 1)
+                except asyncio.TimeoutError:
+                    continue
+            if wiki_paused() > 0 and now() - paused_said > 60:
+                paused_said = now()
+                await tell_streamer({"notice": f"Pictures slowed for {int(wiki_paused())}s - Wikipedia asked us to slow down."})
+            await pile_one(s, kind, label, search, key, big)
+        except Exception as e:
+            print(f"!! picture pile error: {e!r}")
+            await asyncio.sleep(1)
+
+
+async def pile_one(s, kind, label, search, key, big):
+    if True:
         entry = await run_in_threadpool(lib_lookup, kind, label, search)
+        if big and not entry:
+            await tell_streamer({"notice": f"No picture found for: {label}"})
         if not entry or current is not s:
-            continue
+            return
         n = s.pile_counts.get(key, 1)
         pic = entry["pics"][(n - 1) % len(entry["pics"])]         # places: each mention shows another photo
         fkey = (key, pic["file"])
@@ -1324,7 +1365,7 @@ async def pile_worker(s):
             try:
                 shutil.copyfile(LIBRARY / pic["file"], d / name)
             except Exception:
-                continue
+                return
             s.pile_files[fkey] = name
             try:
                 with open(s.dir / "pile.jsonl", "a", encoding="utf-8") as f:
@@ -1350,7 +1391,7 @@ async def library_filler():
             continue
         while current is not None:                     # live: leave the internet to the run
             await asyncio.sleep(30)
-        while backoff["until"] > now():
+        while wiki_paused() > 0:
             await asyncio.sleep(5)
         await run_in_threadpool(lib_lookup, "thing", word, search)
         await asyncio.sleep(3.0)                       # slow and steady: about 20 words a minute
@@ -1369,7 +1410,7 @@ async def mention(request: Request):
     if not s or not secrets.compare_digest(tok, s.token):
         return JSONResponse({"error": "not the live streamer"}, status_code=403)
     data = await request.json()
-    await on_mentions(s, str(data.get("text", ""))[:600])
+    await pictures_from_text(s, str(data.get("text", ""))[:600])
     return {"ok": True}
 
 

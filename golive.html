@@ -253,17 +253,8 @@ function onWindowText(text) {
   if (add && add.length > 1 && !HALLUCINATIONS.test(add)) {
     transcript.push({ t: Date.now() / 1000, text: add });
     countWords(add); addToPage("p", add);
-    const sm = add.match(/\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60})/i);
-    if (sm && live) {
-      const want = sm[1].replace(/[.,!?]+$/, "");
-      warn(`Looking for a picture of: ${want}...`, 5000);
-      fetch(SRC + "/illustrate", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
-        body: JSON.stringify({ kind: "request", text: want }) }).then(r => r.json())
-        .then(d => { if (d.url) onImage(d); else warn(`No picture found for: ${want}`, 5000); })
-        .catch(() => warn("Picture search failed.", 5000));
-    }
-    else if (live) fetch(SRC + "/mention", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
-      body: JSON.stringify({ text: add }) }).catch(() => {});
+    if (live) fetch(SRC + "/mention", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify({ text: add }) }).catch(() => {});      // the stage finds pictures ('show me' too)
     wordsSinceQuestion += add.split(/\s+/).length;
     if (FILLER.some(f => (" " + add.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
     pushFeed("caption", add);
