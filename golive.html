@@ -21,7 +21,6 @@ URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model 
 <p>Leave blank to use the stage's AI.</p>
 <p><label><input type="checkbox" id="spicy"> Spicy interviewer: nosy, lurid, uncomfortable questions (say "pass" to skip one)</label></p>
 <p><label><input type="checkbox" id="school" checked> School flashback sounds while I'm silent (use headphones so the mic doesn't pick them up)</label></p>
-<p><label><input type="checkbox" id="cutout" checked> Put the picture pile behind me (cuts me out of the camera picture; untick on a slow computer)</label></p>
 </details>
 </div>
 <div id="studio" style="display:none">
@@ -66,7 +65,7 @@ async function stageStatus() {
 
 async function initSetup() {
   try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; } catch (e) {}
-  try { if (localStorage.lcCutout === "0") $("cutout").checked = false; if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
+  try { if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
   SRC = await findStage();
   if (!SRC) { $("stageInfo").textContent = "The stage is offline right now — try again later."; return; }
@@ -250,7 +249,6 @@ function updateSchool(silence) {
   const pick = role => { const l = school.bufs[role]; return l && l[Math.floor(Math.random() * l.length)]; };
   if (x > 0.15 && pick("chalk") && due("chalk", 5, 10)) schoolOneShot(pick("chalk"), 0.6, 1, 3);
   if (x > 0.3 && due("heart", 60 / (60 + x * 70), 60 / (60 + x * 70))) heartbeat(0.4 + x * 0.5);
-  if (x > 0.4 && school.teacher.length && due("teacher", 6, 11)) schoolOneShot(school.teacher[Math.floor(Math.random() * school.teacher.length)], 0.9, 0.88);
   if (x > 0.55 && pick("whistle") && due("whistle", 7, 12)) schoolOneShot(pick("whistle"), 0.5, 1, 2);
   if (x > 0.75 && pick("bell") && due("bell", 4, 6)) schoolOneShot(pick("bell"), 0.4 + x * 0.6, 1, 5);
 }
@@ -705,50 +703,6 @@ function drawPile(t, wash) {
   pileHasGif = anyGif;
 }
 
-// ---------- cutting the streamer out of the camera picture (runs in this browser)
-let segmenter = null, segOn = false, segBusy = false, lastSeg = 0;
-const maskCv = document.createElement("canvas"), personCv = document.createElement("canvas");
-async function startSegmenter() {
-  try {
-    const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
-    const v = await import(V + "/vision_bundle.mjs");
-    const files = await v.FilesetResolver.forVisionTasks(V + "/wasm");
-    const opts = d => ({ baseOptions: { delegate: d, modelAssetPath:
-      "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite" },
-      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false });
-    try { segmenter = await v.ImageSegmenter.createFromOptions(files, opts("GPU")); }
-    catch (e) { segmenter = await v.ImageSegmenter.createFromOptions(files, opts("CPU")); }
-  } catch (e) { console.warn("cut-out unavailable", e); warn("Couldn't load the cut-out - the pictures will pile up around you instead.", 6000); }
-}
-function updateMask(t) {
-  if (!segmenter || segBusy || t - lastSeg < 66 || cam.readyState < 2) return;      // about 15 times a second
-  segBusy = true; lastSeg = t;
-  try {
-    segmenter.segmentForVideo(cam, t, res => {
-      const m = res.confidenceMasks && res.confidenceMasks[0];
-      if (m) {
-        const w = m.width, h = m.height, f = m.getAsFloat32Array();
-        if (maskCv.width !== w || maskCv.height !== h) { maskCv.width = w; maskCv.height = h; }
-        const mc = maskCv.getContext("2d"), id = mc.createImageData(w, h);
-        for (let i = 0; i < f.length; i++) { const a = Math.min(1, Math.max(0, (f[i] - 0.25) * 2.2)); id.data[i * 4 + 3] = a * 255; }
-        mc.putImageData(id, 0, 0); segOn = true;
-      }
-      if (res.close) res.close();
-    });
-  } catch (e) { console.warn(e); }
-  segBusy = false;
-}
-function drawPerson(vx, vy, vw, vh, CH) {           // the camera, through the mask, mirrored like the main picture
-  if (personCv.width !== CAM_W || personCv.height !== CH) { personCv.width = CAM_W; personCv.height = CH; }
-  const pc = personCv.getContext("2d");
-  pc.globalCompositeOperation = "copy";
-  pc.save(); pc.translate(CAM_W, 0); pc.scale(-1, 1);
-  pc.drawImage(cam, vx, vy - TOP, vw, vh);
-  pc.globalCompositeOperation = "destination-in"; pc.imageSmoothingEnabled = true;
-  pc.drawImage(maskCv, vx, vy - TOP, vw, vh);
-  pc.restore(); pc.globalCompositeOperation = "source-over";
-  ctx.drawImage(personCv, 0, TOP);
-}
 function drawCollage() {
   ctx.fillStyle = "#fff"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h); ctx.strokeStyle = "#999"; ctx.strokeRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
   ctx.fillStyle = "#000"; ctx.font = F(20); ctx.textAlign = "center";
@@ -924,18 +878,9 @@ function frame() {
     ctx.translate(CAM_W, 0); ctx.scale(-1, 1);
     const vx = (CAM_W - vw * sc) / 2, vy = TOP + (CH - vh * sc) / 2;
     ctx.drawImage(cam, vx, vy, vw * sc, vh * sc); ctx.restore();
-    if (pile.length) {
-      updateMask(t);
+    if (pile.length) {                                 // the see-through pictures lie over everything, you included
       ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
       drawPile(t, ratio);
-      if (segOn) drawPerson(vx, vy, vw * sc, vh * sc, CH);
-      else {                                           // no cut-out: the camera sits framed in the middle of the pile
-        const iw = CAM_W * 0.6, ih = CH * 0.6, ix = (CAM_W - iw) / 2, iy = TOP + (CH - ih) / 2, s2 = Math.max(iw / vw, ih / vh);
-        ctx.fillStyle = "#fff"; ctx.fillRect(ix - 6, iy - 6, iw + 12, ih + 12);
-        ctx.beginPath(); ctx.rect(ix, iy, iw, ih); ctx.clip();
-        ctx.translate(ix + iw, 0); ctx.scale(-1, 1);
-        ctx.drawImage(cam, (iw - vw * s2) / 2, iy + (ih - vh * s2) / 2, vw * s2, vh * s2);
-      }
       ctx.restore();
     }
   }
@@ -998,7 +943,6 @@ function frame() {
 
   // sounds + markers
   updateSchool(onBreak || !started ? 0 : elapsed);
-  if (live && school.on && !school.teacher.length) loadTeacher();
   if (!onBreak) {
     if (elapsed >= SILENCE_LIMIT && !alarmPlayed) { alarmPlayed = true; playAlarm(); pushFeed("marker", "— 60 SECONDS OF SILENCE —"); }
     if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
@@ -1168,8 +1112,6 @@ $("startBtn").onclick = async () => {
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
   startDrawing(); scheduleGhost();
-  try { localStorage.lcCutout = $("cutout").checked ? "1" : "0"; } catch (e) {}
-  if ($("cutout").checked) startSegmenter();
   try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; } catch (e) {}
   loadSchool();
   if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
@@ -1178,7 +1120,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v, updateSchool, school, drawStrips, flashbackLook, drawStopwatch };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, updateSchool, school, drawStrips, flashbackLook, drawStopwatch };
 initSetup();
 })();
 </script>
