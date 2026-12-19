@@ -22,7 +22,7 @@ URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model 
 </details>
 </div>
 <div id="studio" style="display:none">
-<canvas id="view" width="854" height="480"></canvas>
+<canvas id="view" width="1280" height="720"></canvas>
 <p><button id="goBtn" disabled>Go live</button> <button id="breakBtn" disabled>Break</button> <button id="askBtn">Ask now</button> <button id="stopBtn" disabled>End run</button></p>
 <p id="state">Loading...</p>
 <p id="warn" style="display:none"></p>
@@ -32,7 +32,7 @@ URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model 
 <script>
 (() => {
 // ---------------------------------------------------------------- settings
-const W = 854, H = 480;
+const W = 1280, H = 720;
 const SILENCE_LIMIT = 60, QUIET_BEFORE_START = 5, AUDIO_THRESHOLD = 0.015;
 const FILLER = ["um","uh","er","ah","like","basically","literally","you know","sort of","kind of","i mean"];
 const MIN_ASK_GAP = 75;
@@ -222,6 +222,7 @@ function onServerCaption(text) {
   if (!text || onBreak) return;
   subText = text; subShownAt = performance.now();
   transcript.push({ t: Date.now() / 1000, text });
+  countWords(text); addToPage("p", text);
   wordsSinceQuestion += text.split(/\s+/).length;
   if (FILLER.some(f => (" " + text.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
 }
@@ -232,6 +233,10 @@ function onWindowText(text) {
   subText = text; subShownAt = performance.now();
   if (add && add.length > 1 && !HALLUCINATIONS.test(add)) {
     transcript.push({ t: Date.now() / 1000, text: add });
+    countWords(add); addToPage("p", add);
+    const sm = add.match(/\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60})/i);
+    if (sm && live) fetch(SRC + "/illustrate", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify({ kind: "request", text: sm[1].replace(/[.,!?]+$/, "") }) }).then(r => r.json()).then(d => { if (d.url) onImage(d); }).catch(() => {});
     wordsSinceQuestion += add.split(/\s+/).length;
     if (FILLER.some(f => (" " + add.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
     pushFeed("caption", add);
@@ -280,6 +285,8 @@ async function ask(manual = false) {
     question = q; questionAt = performance.now(); wordsSinceQuestion = 0;
     speak(q);
     pushFeed("question", q);
+    addToPage("q", q);
+    if (started) questionTimes.push(Date.now() / 1000 - started);
   } else if (manual) {
     warn("The interviewer didn't come up with a question - try again in a moment.", 4000);
   }
@@ -296,7 +303,7 @@ function scheduleGhost() {
       if (g) {
         const zones = [[0.04, 0.28, 0.2, 0.38], [0.52, 0.72, 0.14, 0.32], [0.06, 0.3, 0.58, 0.72], [0.56, 0.74, 0.52, 0.7]];
         const z = zones[Math.floor(Math.random() * zones.length)];
-        ghosts.push({ text: g.text.slice(0, 110), x: W * (z[0] + Math.random() * (z[1] - z[0])), y: H * (z[2] + Math.random() * (z[3] - z[2])),
+        ghosts.push({ text: g.text.slice(0, 110), x: 800 * (z[0] + Math.random() * (z[1] - z[0])), y: 44 + 552 * (z[2] + Math.random() * (z[3] - z[2])),
                       size: 15 + Math.random() * 9, born: performance.now(), life: 8000 + Math.random() * 7000 });
         pushFeed("ghost", g.text);
       }
@@ -306,7 +313,13 @@ function scheduleGhost() {
 }
 
 // ---------------------------------------------------------------- the frame (what viewers see)
+// Layout (1280x720): top line | camera (left) + document page (right) | two timeline strips (bottom)
 let silenceStart = null, alarmPlayed = false, pauseStart = null, lastTick = 0, lastHourMarked = 0;
+const TOP = 44, CAM_W = 800, MID_B = 596;                       // camera: x 0-800, y 44-596
+const DOC = { x: 800, w: 480 }, PAGE = { x: 838, y: 58, w: 404, h: 500, m: 30 };
+const STRIP_X = 118, STRIP_W = W - STRIP_X - 12;
+const F = px => `${px}px "Times New Roman", Times, serif`;
+const FI = px => `italic ${px}px "Times New Roman", Times, serif`;
 
 function wrap(text, maxW) {
   const words = String(text).split(/\s+/), lines = []; let line = "";
@@ -317,6 +330,205 @@ function fmt(sec) {
   sec = Math.max(0, Math.floor(sec));
   return [Math.floor(sec / 3600), Math.floor(sec % 3600 / 60), sec % 60].map(n => String(n).padStart(2, "0")).join(":");
 }
+function box(lines, cx, cy, px, padX = 14, padY = 8, font = F) {
+  ctx.font = font(px);
+  const lh = Math.round(px * 1.25), w = Math.max(...lines.map(l => ctx.measureText(l).width)) + padX * 2;
+  const h = lines.length * lh + padY * 2, x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = "#fff"; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  lines.forEach((l, k) => ctx.fillText(l, cx, y + padY + lh * k + lh / 2));
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+}
+function loadPic(url) {
+  const img = new Image(); img.crossOrigin = "anonymous";     // stage sends CORS headers, so the canvas stays streamable
+  img.src = SRC + url; return img;
+}
+function drawCover(img, x, y, w, h) {
+  if (!img || !img.complete || !img.naturalWidth) { ctx.fillStyle = "#ddd"; ctx.fillRect(x, y, w, h); return; }
+  const s = Math.max(w / img.naturalWidth, h / img.naturalHeight), sw = w / s, sh = h / s;
+  ctx.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, x, y, w, h);
+}
+
+// ---------- words + pace
+let totalWords = 0; const wordLog = [];                          // [{t, n}]
+function countWords(text) {
+  const n = String(text).split(/\s+/).filter(Boolean).length;
+  totalWords += n; wordLog.push({ t: Date.now() / 1000, n });
+  while (wordLog.length && Date.now() / 1000 - wordLog[0].t > 300) wordLog.shift();
+}
+const pace = () => Math.round(wordLog.reduce((a, b) => a + b.n, 0) / 5);
+
+// ---------- the document: pages that fill and turn, a new chapter each hour
+const BODY = 16, LH = 21;
+let page = { num: 1, chapter: 1, heading: "Hour 1", blocks: [] }, prevPage = null, turnAt = 0;
+let pagesDone = 0, lastIllus = 0, illusBusy = false;
+function layout(pg) {
+  // returns { items: [{kind, text, font, x, y}], overflowAt: {block, line} | null }
+  const items = [], cw = PAGE.w - PAGE.m * 2; let y = PAGE.y + PAGE.m + 22;
+  const bottom = PAGE.y + PAGE.h - PAGE.m - 14;
+  if (pg.heading) { items.push({ kind: "h", text: pg.heading, font: F(24), y: y + 8 }); y += 40; }
+  for (let b = 0; b < pg.blocks.length; b++) {
+    const bl = pg.blocks[b];
+    if (bl.type === "img") {
+      const ih = 150;
+      if (y + ih + 18 > bottom && items.length > (pg.heading ? 1 : 0)) return { items, overflowAt: { block: b, line: 0 } };
+      items.push({ kind: "img", img: bl.img, info: bl.info, y }); y += ih + 22; continue;
+    }
+    ctx.font = bl.type === "q" ? FI(BODY) : F(BODY);
+    const lines = wrap(bl.type === "q" ? "Q: " + bl.text : bl.text, cw);
+    for (let i = 0; i < lines.length; i++) {
+      if (y + LH > bottom) return { items, overflowAt: { block: b, line: i, lines } };
+      items.push({ kind: bl.type, text: lines[i], font: bl.type === "q" ? FI(BODY) : F(BODY), y: y + 15 }); y += LH;
+    }
+    y += 7;                                                     // paragraph gap
+  }
+  return { items, overflowAt: null };
+}
+function turnPage(carry, newChapter) {
+  prevPage = page; turnAt = performance.now(); pagesDone++;
+  const finishedText = page.blocks.filter(b => b.type !== "img").map(b => b.text).join(" ");
+  page = { num: page.num + 1, chapter: newChapter || page.chapter,
+           heading: newChapter ? `Hour ${newChapter}` : "", blocks: carry || [] };
+  maybeIllustrate(finishedText);
+}
+function settle() {
+  for (let guard = 0; guard < 20; guard++) {
+    const { overflowAt } = layout(page);
+    if (!overflowAt) return;
+    const { block, line, lines } = overflowAt;
+    const carry = [];
+    if (lines && line > 0) {                                     // split a paragraph across the page break
+      const bl = page.blocks[block];
+      carry.push({ type: bl.type === "q" ? "p" : bl.type, text: lines.slice(line).join(" ").replace(/^Q: /, "") });
+      bl.text = (bl.type === "q" ? lines.slice(0, line).join(" ").replace(/^Q: /, "") : lines.slice(0, line).join(" "));
+      carry.push(...page.blocks.splice(block + 1));
+    } else carry.push(...page.blocks.splice(block));
+    turnPage(carry);
+  }
+}
+function addToPage(type, text) {
+  if (!text) return;
+  const last = page.blocks[page.blocks.length - 1];
+  if (type === "p" && last && last.type === "p" && last.text.length < 420) last.text += " " + text;
+  else page.blocks.push({ type, text });
+  settle();
+}
+function startChapter(n) { turnPage([], n); }
+async function maybeIllustrate(text) {
+  if (!live || !stageAI || illusBusy || Date.now() / 1000 - lastIllus < 600 || text.split(/\s+/).length < 40) return;
+  illusBusy = true; lastIllus = Date.now() / 1000;
+  try {
+    const r = await fetch(SRC + "/illustrate", { method: "POST",
+      headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify({ kind: "page", text }) });
+    const d = await r.json();
+    if (d.url) { page.blocks.unshift({ type: "img", img: loadPic(d.url), info: d }); settle(); }
+  } catch (e) {}
+  illusBusy = false;
+}
+
+function drawPage(pg, offsetX, alpha) {
+  const { items } = layout(pg);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(offsetX, 0);
+  // stack of finished pages behind (gets thicker as the run goes on)
+  const edges = Math.min(8, Math.ceil(Math.log2(pg.num + 1)));
+  for (let i = edges; i >= 1; i--) {
+    ctx.fillStyle = "#fff"; ctx.strokeStyle = "#bbb";
+    ctx.fillRect(PAGE.x + i * 3, PAGE.y + i * 3, PAGE.w, PAGE.h); ctx.strokeRect(PAGE.x + i * 3, PAGE.y + i * 3, PAGE.w, PAGE.h);
+  }
+  ctx.fillStyle = "rgba(0,0,0,0.18)"; ctx.fillRect(PAGE.x + 4, PAGE.y + 4, PAGE.w, PAGE.h);   // shadow
+  ctx.fillStyle = "#fff"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
+  ctx.strokeStyle = "#999"; ctx.strokeRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
+  // header + footer like a document
+  ctx.font = F(11); ctx.fillStyle = "#777";
+  ctx.fillText(`LiveChallenge · ${name}`, PAGE.x + PAGE.m, PAGE.y + 20);
+  ctx.textAlign = "right"; ctx.fillText(`Hour ${pg.chapter}`, PAGE.x + PAGE.w - PAGE.m, PAGE.y + 20);
+  ctx.textAlign = "center"; ctx.font = F(12); ctx.fillText(String(pg.num), PAGE.x + PAGE.w / 2, PAGE.y + PAGE.h - 14);
+  ctx.textAlign = "left"; ctx.fillStyle = "#000";
+  for (const it of items) {
+    if (it.kind === "img") {
+      const w = PAGE.w - PAGE.m * 2;
+      drawCover(it.img, PAGE.x + PAGE.m, it.y, w, 150);
+      ctx.font = F(10); ctx.fillStyle = "#666";
+      ctx.fillText(`${it.info.query} · ${it.info.creator}, ${it.info.license}`.slice(0, 70), PAGE.x + PAGE.m, it.y + 163);
+      ctx.fillStyle = "#000"; continue;
+    }
+    ctx.font = it.font; ctx.fillText(it.text, PAGE.x + PAGE.m, it.y);
+  }
+  ctx.restore();
+}
+
+// ---------- chapters, pictures, collage
+const chapters = [];                                              // [{hour, title, img}]
+let flash = null;                                                 // {img, caption, until}
+function onChapter(c) {
+  const img = c.cover ? loadPic(c.cover.url) : null;
+  chapters.push({ hour: c.hour, title: c.title, img });
+  if (img) flash = { img, caption: `Hour ${c.hour}: ${c.title}`, until: performance.now() + 10000 };
+}
+function onImage(info) {
+  flash = { img: loadPic(info.url), caption: `${info.query} · ${info.creator}, ${info.license}`, until: performance.now() + 20000 };
+}
+function drawCollage() {
+  ctx.fillStyle = "#fff"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h); ctx.strokeStyle = "#999"; ctx.strokeRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
+  ctx.fillStyle = "#000"; ctx.font = F(20); ctx.textAlign = "center";
+  ctx.fillText("The day in pictures", PAGE.x + PAGE.w / 2, PAGE.y + 34); ctx.textAlign = "left";
+  const cols = 4, cw = (PAGE.w - 40) / cols, chh = (PAGE.h - 70) / 6;
+  for (let i = 0; i < 24; i++) {
+    const x = PAGE.x + 20 + (i % cols) * cw, y = PAGE.y + 50 + Math.floor(i / cols) * chh, c = chapters.find(c => c.hour === i + 1);
+    if (c && c.img) drawCover(c.img, x + 2, y + 2, cw - 4, chh - 16); else { ctx.strokeStyle = "#ccc"; ctx.strokeRect(x + 2, y + 2, cw - 4, chh - 16); }
+    ctx.font = F(10); ctx.fillStyle = "#333";
+    ctx.fillText(`${i + 1}${c ? " " + c.title : ""}`.slice(0, 18), x + 3, y + chh - 3);
+  }
+}
+
+// ---------- the two timeline strips (the silence meter)
+const SLICE = 2;                                                  // seconds per slice
+const sliceSpeak = new Float32Array(26 * 1800), sliceN = new Uint16Array(26 * 1800), sliceBreak = new Uint8Array(26 * 1800);
+const questionTimes = [];
+function sample(speaking) {
+  if (!started) return;
+  const i = Math.floor((Date.now() / 1000 - started) / SLICE);
+  if (i < 0 || i >= sliceN.length) return;
+  sliceN[i]++; if (speaking) sliceSpeak[i]++; if (onBreak) sliceBreak[i] = 1;
+}
+const sliceVal = i => sliceN[i] ? sliceSpeak[i] / sliceN[i] : 0;
+function drawStrips(silentFor) {
+  const y0 = MID_B, nowI = started ? Math.floor((Date.now() / 1000 - started) / SLICE) : -1;
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, y0, W, H - y0);
+  ctx.strokeStyle = "#000"; ctx.beginPath(); ctx.moveTo(0, y0 + 0.5); ctx.lineTo(W, y0 + 0.5); ctx.stroke();
+  ctx.font = F(14); ctx.fillStyle = "#000";
+  ctx.fillText("last 10 min", 12, y0 + 34); ctx.fillText("24 hours", 12, y0 + 92);
+  // strip 1: last 10 minutes, scrolling; the current silence grows at the right edge
+  const n1 = 300, bw = STRIP_W / n1, base1 = y0 + 50;
+  for (let k = 0; k < n1; k++) {
+    const i = nowI - (n1 - 1 - k); if (i < 0) continue;
+    const x = STRIP_X + k * bw;
+    if (sliceBreak[i]) { ctx.fillStyle = "#ccc"; ctx.fillRect(x, base1 - 40, bw, 40); continue; }
+    const v = sliceVal(i); ctx.fillStyle = "#000"; ctx.fillRect(x, base1 - Math.max(1, v * 40), Math.max(1, bw - 0.6), Math.max(1, v * 40));
+  }
+  if (silentFor > 2 && nowI >= 0) {
+    const span = Math.min(n1, Math.ceil(silentFor / SLICE)), x = STRIP_X + (n1 - span) * bw;
+    const a = Math.min(1, silentFor / SILENCE_LIMIT);
+    ctx.fillStyle = silentFor >= SILENCE_LIMIT ? "rgba(190,0,0,0.85)" : `rgba(0,0,0,${0.12 + a * 0.6})`;
+    ctx.fillRect(x, base1 + 2, span * bw, 8);
+    ctx.font = F(14); ctx.fillStyle = silentFor >= SILENCE_LIMIT ? "#b00" : "#000"; ctx.textAlign = "right";
+    ctx.fillText(`silent ${Math.floor(silentFor)}s`, STRIP_X + STRIP_W, y0 + 16); ctx.textAlign = "left";
+  }
+  // strip 2: the whole run, filling left to right (2-minute slices)
+  const per = 60, n2 = Math.ceil(TARGET / SLICE / per), bw2 = STRIP_W / n2, base2 = y0 + 108;
+  for (let k = 0; k <= Math.min(n2 - 1, Math.floor(nowI / per)); k++) {
+    let sp = 0, nn = 0, br = 0;
+    for (let i = k * per; i < (k + 1) * per && i <= nowI; i++) { if (sliceN[i]) { sp += sliceVal(i); nn++; } br |= sliceBreak[i]; }
+    const v = nn ? sp / nn : 0, x = STRIP_X + k * bw2;
+    ctx.fillStyle = br ? "#bbb" : "#000"; ctx.fillRect(x, base2 - Math.max(1, v * 34), Math.max(1, bw2), Math.max(1, v * 34));
+  }
+  ctx.fillStyle = "#000";
+  for (const qt of questionTimes) ctx.fillRect(STRIP_X + (qt / TARGET) * STRIP_W, base2 + 3, 1, 4);
+  ctx.font = F(10); ctx.fillStyle = "#555";
+  for (let h = 0; h <= 24; h += 6) { const x = STRIP_X + (h / 24) * STRIP_W; ctx.fillRect(x, base2 + 1, 1, 3); ctx.fillText(`${h}h`, Math.min(x + 2, W - 24), base2 + 12); }
+  if (nowI >= 0) { const x = STRIP_X + Math.min(1, nowI * SLICE / TARGET) * STRIP_W; ctx.fillStyle = "#b00"; ctx.fillRect(x, base2 - 38, 2, 44); }
+}
 
 function frame() {
   const t = performance.now(), nowS = Date.now() / 1000;
@@ -326,71 +538,69 @@ function frame() {
   let elapsed = 0;
   if (!speaking && silenceStart && !onBreak) { const raw = nowS - silenceStart; if (raw > QUIET_BEFORE_START) elapsed = raw - QUIET_BEFORE_START; }
   const ratio = Math.min(elapsed / SILENCE_LIMIT, 1);
+  const silentFor = (!speaking && silenceStart && !onBreak) ? nowS - silenceStart : 0;
+  sample(speaking);
 
-  // camera (mirrored, cropped to fill)
-  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-  if (cam.readyState >= 2 && !onBreak) {
-    const vw = cam.videoWidth, vh = cam.videoHeight, s = Math.max(W / vw, H / vh);
-    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
-    ctx.drawImage(cam, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s); ctx.restore();
-  }
-
-  // Plain style, same as the site pages: default serif font, black text on white, centred.
-  const F = px => `${px}px "Times New Roman", Times, serif`;
-  function box(lines, cy, px, padX = 14, padY = 8) {
-    ctx.font = F(px);
-    const lh = Math.round(px * 1.25), w = Math.max(...lines.map(l => ctx.measureText(l).width)) + padX * 2;
-    const h = lines.length * lh + padY * 2, x = (W - w) / 2, y = cy - h / 2;
-    ctx.fillStyle = "#fff"; ctx.fillRect(x, y, w, h);
-    ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    lines.forEach((l, k) => ctx.fillText(l, W / 2, y + padY + lh * k + lh / 2));
-    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
-  }
-
+  // camera (mirrored, cropped to fill the left area)
+  ctx.fillStyle = "#000"; ctx.fillRect(0, TOP, CAM_W, MID_B - TOP);
+  const CH = MID_B - TOP;
   if (onBreak) {
-    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, TOP, CAM_W, CH);
     ctx.fillStyle = "#000"; ctx.textAlign = "center";
-    ctx.font = F(44); ctx.fillText("Break", W / 2, H / 2 - 8);
-    ctx.font = F(24); ctx.fillText(`back soon, ${fmt(nowS - breakStart)}`, W / 2, H / 2 + 30);
+    ctx.font = F(48); ctx.fillText("Break", CAM_W / 2, TOP + CH / 2 - 8);
+    ctx.font = F(26); ctx.fillText(`back soon, ${fmt(nowS - breakStart)}`, CAM_W / 2, TOP + CH / 2 + 32);
     ctx.textAlign = "left";
-  } else {
-    // red fill
-    if (ratio > 0) {
-      const flash = Math.floor(t / 1000 * (2 + ratio * 8)) % 2;
-      ctx.fillStyle = flash ? "rgba(180,0,0,0.55)" : "rgba(180,0,0,0.3)";
-      ctx.fillRect(0, H - ratio * H, W, ratio * H);
-    }
-    // ghosts: old lines drifting back
-    for (let i = ghosts.length - 1; i >= 0; i--) {
+  } else if (cam.readyState >= 2) {
+    const vw = cam.videoWidth, vh = cam.videoHeight, sc = Math.max(CAM_W / vw, CH / vh);
+    ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
+    ctx.translate(CAM_W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(cam, (CAM_W - vw * sc) / 2, TOP + (CH - vh * sc) / 2, vw * sc, vh * sc); ctx.restore();
+  }
+  if (!onBreak) {
+    ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
+    for (let i = ghosts.length - 1; i >= 0; i--) {                 // old lines drifting back
       const g = ghosts[i], age = t - g.born;
       if (age > g.life + 2500) { ghosts.splice(i, 1); continue; }
       const a = age < 2500 ? age / 2500 : age > g.life ? 1 - (age - g.life) / 2500 : 1;
-      ctx.globalAlpha = 0.4 * Math.max(0, a); ctx.fillStyle = "#fff"; ctx.font = F(g.size + 4);
-      wrap(g.text, W * 0.4).forEach((l, k) => ctx.fillText(l, g.x, g.y + k * (g.size + 4) * 1.2));
+      ctx.globalAlpha = 0.4 * Math.max(0, a); ctx.fillStyle = "#fff"; ctx.font = F(g.size + 6);
+      wrap(g.text, CAM_W * 0.42).forEach((l, k) => ctx.fillText(l, g.x, g.y + k * (g.size + 6) * 1.2));
       ctx.globalAlpha = 1;
     }
+    if (flash && t < flash.until) {                               // a picture over the camera
+      const a = Math.min(1, (flash.until - t) / 800), mw = 560, mh = 360, x = (CAM_W - mw) / 2, y = TOP + 60;
+      ctx.globalAlpha = a; ctx.fillStyle = "#fff"; ctx.fillRect(x - 10, y - 10, mw + 20, mh + 44);
+      drawCover(flash.img, x, y, mw, mh);
+      ctx.fillStyle = "#000"; ctx.font = F(16); ctx.textAlign = "center"; ctx.fillText(flash.caption.slice(0, 80), CAM_W / 2, y + mh + 24);
+      ctx.textAlign = "left"; ctx.globalAlpha = 1;
+    }
+    if (question) {                                               // the interviewer's question
+      const age = t - questionAt, a = age > 25000 ? Math.max(0, 1 - (age - 25000) / 1500) : 1;
+      if (a > 0) { ctx.globalAlpha = a; ctx.font = F(32); box(wrap(question, CAM_W * 0.8), CAM_W / 2, TOP + CH * 0.72, 32, 18, 12); ctx.globalAlpha = 1; }
+      else question = "";
+    }
+    ctx.restore();
   }
 
-  // top line: silence, run clock, name, viewers
-  const runT = started ? nowS - started : 0;
-  const hourNow = Math.floor(runT / 3600);
-  const runText = !started ? "not live" : runT >= TARGET ? `24 hours complete, ${fmt(runT)}` : `hour ${hourNow + 1} of 24, ${fmt(runT)}`;
-  const top = [`silence ${elapsed.toFixed(1)}s`, runText, onBreak ? "break" : speaking ? "speaking" : "silent", name]
-    .concat(live ? [`${viewers} watching`] : []).join(" | ");
-  box([top], 24, 20);
-
-  // question
-  if (question && !onBreak) {
-    const age = t - questionAt, a = age > 25000 ? Math.max(0, 1 - (age - 25000) / 1500) : 1;
-    if (a > 0) { ctx.globalAlpha = a; ctx.font = F(30); box(wrap(question, W * 0.78), H * 0.36, 30, 18, 12); ctx.globalAlpha = 1; }
-    else question = "";
+  // the document panel
+  ctx.fillStyle = "#e4e4e4"; ctx.fillRect(DOC.x, TOP, DOC.w, MID_B - TOP);
+  const runT = started ? nowS - started : 0, hourNow = Math.floor(runT / 3600);
+  if (started && runT >= TARGET && Math.floor(nowS / 30) % 10 === 0) drawCollage();   // 30 s of every 5 min once complete
+  else {
+    const tt = t - turnAt;
+    if (prevPage && tt < 700) { drawPage(page, 0, 1); drawPage(prevPage, -tt / 700 * 420, 1 - tt / 700); }
+    else drawPage(page, 0, 1);
   }
 
-  // captions
-  if (subText && !onBreak) {
-    const age = t - subShownAt, a = age < 300 ? age / 300 : age > 4500 ? Math.max(0, 1 - (age - 4500) / 600) : 1;
-    if (a > 0) { ctx.globalAlpha = a; ctx.font = F(26); const ls = wrap(subText, W - 80).slice(-2); box(ls, H - 20 - ls.length * 16, 26); ctx.globalAlpha = 1; }
-  }
+  // top line
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, TOP);
+  ctx.strokeStyle = "#000"; ctx.beginPath(); ctx.moveTo(0, TOP - 0.5); ctx.lineTo(W, TOP - 0.5); ctx.stroke();
+  const clock = new Date().toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short" });
+  const runText = !started ? "not live" : runT >= TARGET ? `24 hours complete · ${fmt(runT)}` : `hour ${hourNow + 1} of 24 · ${fmt(runT)}`;
+  const top = [runText, clock, `${totalWords.toLocaleString()} words · ${pace()} per minute`,
+               onBreak ? "break" : speaking ? "speaking" : `silence ${elapsed.toFixed(1)}s`, live ? `${name} · ${viewers} watching` : name].join("   |   ");
+  ctx.font = F(19); ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.fillText(top, W / 2, 28); ctx.textAlign = "left";
+
+  drawStrips(silentFor);
 
   // sounds + markers
   if (!onBreak) {
@@ -403,6 +613,7 @@ function frame() {
   if (started && hourNow > lastHourMarked) {
     lastHourMarked = hourNow;
     pushFeed("marker", hourNow === 24 ? "— 24 HOURS —" : `— HOUR ${hourNow} —`);
+    if (hourNow < 24) startChapter(hourNow + 1);
   }
 
   // automatic questions at natural pauses
@@ -431,7 +642,7 @@ function startRecorder() {
     if (a) recStream.addTrack(a);
   }
   const mimeType = pickMime();
-  recorder = new MediaRecorder(recStream, { mimeType, videoBitsPerSecond: 1200000, audioBitsPerSecond: 96000 });
+  recorder = new MediaRecorder(recStream, { mimeType, videoBitsPerSecond: 2500000, audioBitsPerSecond: 96000 });
   recorder.ondataavailable = e => {
     if (e.data && e.data.size && ws && ws.readyState === 1) {
       ws.send(e.data);
@@ -455,6 +666,8 @@ function connect(resume) {
       if (!settled) { settled = true; return resolve(m); }
       if (m.ended) onEnded(m);
       if (m.caption) onServerCaption(m.caption);
+      if (m.chapter) onChapter(m.chapter);
+      if (m.image) onImage(m.image);
       if (m.captions === false && !whisper) { setState("Captions moved to this computer."); startWhisper(); }
     };
     ws.onerror = () => { if (!settled) { settled = true; resolve({ ok: false, error: "Can't reach the stage." }); } };
@@ -562,6 +775,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, countWords, startChapter };
 initSetup();
 })();
 </script>

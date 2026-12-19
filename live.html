@@ -10,8 +10,8 @@
 <p>LiveChallenge: <span id="state">connecting...</span> <span id="who"></span> <span id="viewers"></span><span id="dot"></span></p>
 <div id="prog" hidden><div></div></div>
 <p id="overlay">connecting...</p>
-<div id="gate" style="display:none;width:640px;max-width:100%;aspect-ratio:16/9;margin:0 auto;border:1px solid #000;cursor:pointer;align-items:center;justify-content:center">click to watch</div>
-<video id="video" width="640" playsinline muted autoplay style="display:none;max-width:100%;margin:0 auto"></video>
+<div id="gate" style="display:none;width:854px;max-width:100%;aspect-ratio:16/9;margin:0 auto;border:1px solid #000;cursor:pointer;align-items:center;justify-content:center">click to watch</div>
+<video id="video" width="854" playsinline muted autoplay style="display:none;max-width:100%;margin:0 auto"></video>
 <p>Transcript:</p>
 <div id="feed"></div>
 <span id="share" hidden></span><span id="p2p" hidden></span>
@@ -140,7 +140,7 @@
     const stick = nearBottom();
     const div = document.createElement("div");
     div.className = "ev " + e.type;
-    const label = { question: "Q: ", ghost: "(old line) ", status: "* " }[e.type] || "";
+    const label = { question: "Q: ", ghost: "(old line) ", status: "* ", chapter: "chapter: " }[e.type] || "";
     div.textContent = (e.type === "marker" ? "" : tfmt(e.t) + " ") + label + e.text;
     feedEl.appendChild(div);
     while (feedEl.childElementCount > 600) feedEl.firstChild.remove();

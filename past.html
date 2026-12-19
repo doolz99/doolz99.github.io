@@ -11,7 +11,8 @@
 <div id="list">Loading...</div>
 <div id="player" style="display:none">
 <p id="note"></p>
-<video id="video" width="640" controls playsinline></video>
+<video id="video" width="854" controls playsinline style="max-width:100%"></video>
+<div id="chapters"></div>
 <p>Transcript (click a line to jump there):</p>
 <div id="tr"></div>
 </div>
@@ -51,13 +52,29 @@
       const div = document.createElement("div");
       div.className = "ev " + e.type;
       const off = e.t - startEpoch;
-      const label = { question: "Q: ", ghost: "(old line) ", status: "* " }[e.type] || "";
+      const label = { question: "Q: ", ghost: "(old line) ", status: "* ", chapter: "chapter: " }[e.type] || "";
       div.textContent = `${Math.floor(off / 3600)}:${String(Math.floor(off % 3600 / 60)).padStart(2, "0")} ${label}${e.text}`;
       div.style.cursor = "pointer";
       div.onclick = () => { const v = $("video"); v.currentTime = Math.max(0, off - 3); v.play().catch(() => {}); };
       tr.appendChild(div);
     }
   } catch (e) { $("tr").textContent = "Transcript unavailable."; }
+
+  // chapters: one per hour, with the cover picture the stage chose (click to jump there)
+  if (run.chapters && run.chapters.length) {
+    const box = $("chapters"); box.innerHTML = "<p>Chapters:</p>";
+    for (const c of run.chapters) {
+      const p = document.createElement("p"); p.style.cursor = "pointer";
+      if (c.cover && src) {
+        const img = document.createElement("img"); img.width = 120; img.alt = "";
+        img.src = src.replace(/\/+$/, "") + `/pic/${encodeURIComponent(id)}/cover_${String(c.hour).padStart(2, "0")}.jpg`;
+        img.onerror = () => img.remove(); p.appendChild(img); p.appendChild(document.createElement("br"));
+      }
+      p.appendChild(document.createTextNode(`Hour ${c.hour}: ${c.title}`));
+      p.onclick = () => { const v = $("video"); v.currentTime = (c.hour - 1) * 3600; v.play().catch(() => {}); };
+      box.appendChild(p);
+    }
+  }
 
   // video (stored on the stage laptop - only plays while it's online)
   if (!src) { $("note").textContent = "The video server is offline right now. The transcript is still here."; return; }

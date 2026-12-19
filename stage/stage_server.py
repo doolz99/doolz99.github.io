@@ -11,7 +11,7 @@
 #
 # Setup + running: see README.txt in this folder.
 
-import asyncio, base64, json, os, re, secrets, shutil, subprocess, sys, threading, time, types
+import asyncio, base64, json, os, re, secrets, shutil, subprocess, sys, threading, time, types, urllib.parse
 import urllib.request, urllib.error
 from collections import deque
 from datetime import datetime, timezone
@@ -59,6 +59,7 @@ def load_config():
 CFG = load_config()
 TARGET_SECONDS = int(os.environ.get("LC_TARGET_SECONDS") or CFG["target_hours"] * 3600)
 GRACE_SECONDS = int(os.environ.get("LC_GRACE_SECONDS") or CFG["grace_seconds"])
+HOUR = int(os.environ.get("LC_HOUR_SECONDS") or 3600)      # chapter length (only changed for testing)
 PORT = int(CFG["port"])
 
 DATA = Path(CFG["data_dir"])
@@ -205,9 +206,9 @@ class Session:
                 "-fflags", "+genpts", "-i", "pipe:0",
                 "-map", "0:v", "-map", "0:a?",
                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                "-b:v", "800k", "-maxrate", "900k", "-bufsize", "1800k",
+                "-b:v", "1800k", "-maxrate", "2000k", "-bufsize", "4000k",
                 "-r", "24", "-g", "96", "-keyint_min", "96", "-sc_threshold", "0",
-                "-vf", "scale=-2:480", "-pix_fmt", "yuv420p",
+                "-vf", "scale=-2:720", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "1",
                 "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
                 "-hls_playlist_type", "event",
@@ -287,7 +288,9 @@ def finalize_blocking(s, force_delete=False, duration=None):
         duration = getattr(s, "last_data", now()) - s.started
     if duration >= TARGET_SECONDS and not force_delete:
         meta = {"id": s.id, "name": s.name, "started": iso(s.started),
-                "duration": round(duration), "transcript": f"transcripts/{s.id}.jsonl"}
+                "duration": round(duration), "transcript": f"transcripts/{s.id}.jsonl",
+                "chapters": [{"hour": c["hour"], "title": c["title"], "cover": bool(c.get("cover"))}
+                             for c in getattr(s, "chapters", [])]}
         (s.dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
         items = [m for m in load_past() if m["id"] != s.id]
         items.insert(0, meta)
@@ -450,7 +453,7 @@ def start_ollama_if_needed():
         cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
         exe = str(cand) if cand.exists() else None
     if not exe:
-        print("AI interviewer: Ollama not installed - using the built-in question system.")
+        print("AI interviewer: Ollama not installed - no AI questions until it is.")
         return
     try:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -463,7 +466,7 @@ def start_ollama_if_needed():
         if check_ai():
             print(f"AI interviewer: {AI_MODEL} ready.")
             return
-    print("AI interviewer: not available - using the built-in question system.")
+    print("AI interviewer: not available - no AI questions until Ollama is running.")
 
 
 def warm_up_ai():
@@ -648,6 +651,9 @@ async def on_server_caption(text):
             return
     add_feed_event(s, "caption", text)
     await tell_streamer({"caption": text})
+    m = SHOW_ME.search(text)
+    if m:
+        asyncio.create_task(show_requested(s, m.group(1).strip(" .,!?")))
 
 
 # ---------------------------------------------------------------- app
@@ -660,6 +666,7 @@ async def lifespan(_app):
     global MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()
     task = asyncio.create_task(grace_watcher())
+    asyncio.create_task(chapter_watcher())
 
     async def ai_watch():          # notice if Ollama starts/stops later
         while True:
@@ -673,6 +680,175 @@ async def lifespan(_app):
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+# ---------------------------------------------------------------- pictures (Openverse) + hourly chapters
+
+OPENVERSE = "https://api.openverse.org/v1/images/"
+SHOW_ME = re.compile(r"\b(?:show me|show us|picture of|pull up|image of)\s+(?:a |an |the |some |me )?(.{2,60})", re.I)
+pic_lock = threading.Lock()
+pic_cache = {}
+
+
+def http_get(url, timeout=20, limit=6_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "LiveChallenge/1.0 (doolz99.github.io)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit), r.headers.get("Content-Type", "")
+
+
+def find_picture(query):
+    """Search Openverse (openly licensed images, mature content filtered out). Returns a result dict or None."""
+    q = re.sub(r"[^\w\s'-]", " ", query).strip()[:80]
+    if not q:
+        return None
+    if q.lower() in pic_cache:
+        return pic_cache[q.lower()]
+    with pic_lock:
+        try:
+            data, _ = http_get(OPENVERSE + "?" + urllib.parse.urlencode({"q": q, "page_size": 8, "mature": "false"}))
+            results = json.loads(data).get("results", [])
+        except Exception as e:
+            print(f"!! picture search failed ({q}): {e}")
+            return None
+    for r in results:
+        if r.get("mature") or str(r.get("filetype") or "jpg").lower() not in ("jpg", "jpeg", "png", "webp"):
+            continue
+        for url in (r.get("url"), r.get("thumbnail")):
+            if not url:
+                continue
+            try:
+                img, ctype = http_get(url)
+                if len(img) > 2000 and ("image" in ctype or url.endswith((".jpg", ".jpeg", ".png", ".webp"))):
+                    res = {"bytes": img, "query": q, "title": (r.get("title") or "")[:80],
+                           "creator": (r.get("creator") or "unknown")[:60],
+                           "license": f"CC {str(r.get('license', '')).upper()} {r.get('license_version') or ''}".strip(),
+                           "source": r.get("foreign_landing_url") or ""}
+                    pic_cache[q.lower()] = res
+                    return res
+            except Exception:
+                continue
+    return None
+
+
+def save_picture(s, pic, name):
+    d = s.dir / "pics"
+    d.mkdir(exist_ok=True)
+    (d / name).write_bytes(pic["bytes"])
+    return {"url": f"/pic/{s.id}/{name}", "query": pic["query"], "title": pic["title"],
+            "creator": pic["creator"], "license": pic["license"], "source": pic["source"]}
+
+
+def ai_short(prompt, max_tokens=16):
+    if not ai_ok:
+        return ""
+    try:
+        out = ollama_call("/api/generate", {"model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": "60m",
+                                            "options": {"num_predict": max_tokens, "temperature": 0.4}}, timeout=60)
+        line = next((l.strip() for l in (out.get("response") or "").splitlines() if l.strip()), "")
+        return line.strip("\"'`.* ").strip()[:60]
+    except Exception:
+        return ""
+
+
+def picture_query(text):
+    """Ask the AI for one concrete, picturable thing in what was said (or nothing)."""
+    q = ai_short("From this piece of someone talking, name ONE concrete thing that could be shown as a photo "
+                 "(an object, place, animal or scene), in 1 to 4 words. If nothing concrete is mentioned, reply NONE.\n"
+                 f'Text: "{text[-700:]}"\nReply with only the words.', 12)
+    return "" if not q or "none" in q.lower() else q
+
+
+def run_pics(sid):
+    d = SESSIONS / sid / "pics"
+    return len(list(d.glob("*"))) if d.exists() else 0
+
+
+@app.post("/illustrate")
+async def illustrate(request: Request):
+    """kind=page: pick something from the text to illustrate. kind=request: show exactly what was asked for."""
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    if not s or not secrets.compare_digest(tok, s.token):
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    data = await request.json()
+    kind, text = str(data.get("kind", "page")), str(data.get("text", ""))[:1500]
+    query = text.strip() if kind == "request" else await run_in_threadpool(picture_query, text)
+    if not query:
+        return {"none": True}
+    pic = await run_in_threadpool(find_picture, query)
+    if not pic:
+        return {"none": True, "query": query}
+    info = save_picture(s, pic, f"{run_pics(s.id) + 1:04d}.jpg")
+    add_feed_event(s, "image", f"[image: {info['query']}] {info['creator']}, {info['license']}")
+    return info
+
+
+async def show_requested(s, query):
+    pic = await run_in_threadpool(find_picture, query)
+    if pic and current is s:
+        info = save_picture(s, pic, f"{run_pics(s.id) + 1:04d}.jpg")
+        add_feed_event(s, "image", f"[image: {info['query']}] {info['creator']}, {info['license']}")
+        await tell_streamer({"image": info, "mode": "flash"})
+
+
+@app.get("/pic/{sid}/{name}")
+async def pic(sid: str, name: str):
+    if not ID_RE.match(sid) or not re.match(r"^(\d{4}|cover_\d{2})\.jpg$", name):
+        return Response(status_code=404)
+    if not ((current and current.id == sid) or sid in past_ids()):
+        return Response(status_code=404)
+    path = SESSIONS / sid / "pics" / name
+    if not path.exists():
+        return Response(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+def hour_text(s, hour):
+    lo, hi = s.started + hour * HOUR, s.started + (hour + 1) * HOUR
+    lines = []
+    try:
+        for l in (s.dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines():
+            e = json.loads(l)
+            if e["type"] == "caption" and lo <= e["t"] < hi:
+                lines.append(e["text"])
+    except Exception:
+        pass
+    return " ".join(lines)
+
+
+async def chapter_watcher():
+    """When an hour of the run finishes: give it a title and a cover picture."""
+    while True:
+        await asyncio.sleep(20)
+        s = current
+        if not s:
+            continue
+        done = int((s.last_data - s.started) // HOUR)
+        while getattr(s, "chapters_done", 0) < done and current is s:
+            hour = getattr(s, "chapters_done", 0)
+            s.chapters_done = hour + 1
+            text = await run_in_threadpool(hour_text, s, hour)
+            title = ""
+            if text.strip():
+                title = await run_in_threadpool(ai_short,
+                    "Give a short, evocative chapter title (2 to 4 words) for this hour of someone thinking out loud. "
+                    f'Only the title.\nText: "{text[-2500:]}"', 12)
+            title = title or "untitled"
+            cover = None
+            q = await run_in_threadpool(picture_query, text) if text.strip() else ""
+            pic = await run_in_threadpool(find_picture, q) if q else None
+            if pic and current is s:
+                cover = save_picture(s, pic, f"cover_{hour + 1:02d}.jpg")
+            chapter = {"hour": hour + 1, "title": title, "cover": cover}
+            s.chapters = getattr(s, "chapters", []) + [chapter]
+            try:
+                (s.dir / "chapters.json").write_text(json.dumps(s.chapters), encoding="utf-8")
+            except Exception:
+                pass
+            add_feed_event(s, "chapter", f"Hour {hour + 1}: {title}")
+            await tell_streamer({"chapter": chapter})
+
+
 
 
 @app.get("/health")
@@ -863,7 +1039,7 @@ async def past():
 
 # ---------- live transcript feed
 
-FEED_TYPES = {"caption", "question", "ghost", "marker", "status"}
+FEED_TYPES = {"caption", "question", "ghost", "marker", "status", "chapter", "image"}
 feed_history = deque(maxlen=400)
 feed_seq = 0
 subscribers = set()
@@ -1123,13 +1299,13 @@ def shutdown():
 
 
 def port_in_use(port):
+    """True if something is actually answering on the port (another stage)."""
     import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        try:
-            sock.bind(("127.0.0.1", port))
-            return False
-        except OSError:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
             return True
+    except OSError:
+        return False
 
 
 def main():
