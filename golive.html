@@ -19,6 +19,8 @@
 <p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
 URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
 <p>Leave blank to use the stage's AI.</p>
+<p><label><input type="checkbox" id="topicsMode"> Topics mode: list topics, then subtopics, and talk through them (Space after each; your own voice plays them back; no AI questions)</label>
+   &nbsp; listing time <input id="tmMinutes" value="8" size="2"> min</p>
 <p><label><input type="checkbox" id="gaze" checked> Show when I look away from the screen (face tracking on this computer)</label></p>
 <p><label><input type="checkbox" id="hq" checked> High-quality recording (6 Mbps - untick if your upload is slow)</label></p>
 <p><label><input type="checkbox" id="spicy"> Spicy interviewer: nosy, lurid, uncomfortable questions (say "pass" to skip one)</label></p>
@@ -46,7 +48,7 @@ const $ = id => document.getElementById(id);
 const canvas = $("view"), ctx = canvas.getContext("2d"), cam = $("cam");
 
 let SRC = null, TARGET = 24 * 3600;
-let name = "", token = null, sessionId = null, started = null;
+let name = "", token = null, sessionId = null, started = null, speakingNow = false;
 let live = false, ended = false, userStopping = false, onBreak = false, breakStart = 0;
 let ws = null, recorder = null, recStream = null, reconnectUntil = 0;
 let viewers = 0, stageAI = false, stageCaptions = false;
@@ -66,7 +68,7 @@ async function stageStatus() {
 }
 
 async function initSetup() {
-  try { if (localStorage.lcGaze === "0") $("gaze").checked = false; } catch (e) {}
+  try { if (localStorage.lcGaze === "0") $("gaze").checked = false; if (localStorage.lcTopics === "1") $("topicsMode").checked = true; if (localStorage.lcTmMin) $("tmMinutes").value = localStorage.lcTmMin; } catch (e) {}
   try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; if (localStorage.lcHq === "0") $("hq").checked = false; } catch (e) {}
   try { if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
@@ -114,7 +116,8 @@ async function startCamera() {
   sfxOut = audioCtx.createGain(); sfxOut.connect(audioCtx.destination); sfxOut.connect(merger, 0, 1);
   const proc = audioCtx.createScriptProcessor(4096, 1, 1);
   proc.onaudioprocess = e => {
-    pcm.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    const chunk = new Float32Array(e.inputBuffer.getChannelData(0));
+    pcm.push(chunk); tmPush(chunk);
     const max = Math.ceil(pcmRate * 8 / 4096);
     while (pcm.length > max) pcm.shift();
   };
@@ -358,6 +361,7 @@ function onServerCaption(text) {
 function onWindowText(text) {
   if (!text || HALLUCINATIONS.test(text.trim())) return;
   let add = newPart(lastWindowText, text);
+  if (add) tmCaption(add, 2);
   lastWindowText = text;
   subText = text; subShownAt = performance.now();
   const add0 = add;
@@ -412,6 +416,257 @@ function longSilences() {                          // times you went quiet for 3
   return runs + (run >= 15 ? 1 : 0);
 }
 
+// ---------------------------------------------------------------- Topics mode
+// List topics (Space after each) -> one is picked -> list its subtopics -> talk about them one by one.
+// Every item is a clip of your own voice plus a picture; your voice is what plays them back. No AI voice.
+const TM = { on: false, phase: "off", topics: [], cur: null, sub: null, items: [], phaseEnd: 0, buf: [], capStart: 0,
+             caps: [], adding: false, fadeAt: 0, flash: null, talkStart: 0, seq: 0, msg: "" };
+const TM_SUB_MINUTES = 3;
+function tmMinutes() { const v = parseFloat($("tmMinutes").value); return isFinite(v) && v >= 1 ? Math.min(30, v) : 8; }
+function tmPush(chunk) {                              // mic audio since the last mark (max 30 s)
+  if (!TM.on) return;
+  TM.buf.push(chunk);
+  const max = Math.ceil(pcmRate * 30 / chunk.length);
+  while (TM.buf.length > max) TM.buf.shift();
+}
+function tmTrim(f) {                                  // cut the quiet off both ends (keep a little padding)
+  const win = Math.floor(pcmRate * 0.02), rms = [];
+  for (let i = 0; i + win <= f.length; i += win) { let s = 0; for (let j = i; j < i + win; j++) s += f[j] * f[j]; rms.push(Math.sqrt(s / win)); }
+  const peak = Math.max(0.0001, ...rms), th = Math.max(0.008, peak * 0.15);
+  let a = rms.findIndex(v => v > th), b = rms.length - 1 - [...rms].reverse().findIndex(v => v > th);
+  if (a < 0) return null;
+  const pad = Math.floor(0.25 / 0.02);
+  a = Math.max(0, a - pad); b = Math.min(rms.length - 1, b + pad);
+  return f.slice(a * win, (b + 1) * win);
+}
+function tmJoin(chunks) { const n = chunks.reduce((a, c) => a + c.length, 0), f = new Float32Array(n); let o = 0; for (const c of chunks) { f.set(c, o); o += c.length; } return f; }
+function tmWav(f) {                                   // 16-bit mono WAV at half rate (small, fine for a voice)
+  const step = pcmRate >= 44100 ? 2 : 1, rate = Math.round(pcmRate / step), n = Math.floor(f.length / step);
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf), w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, f[i * step])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
+  return new Blob([buf], { type: "audio/wav" });
+}
+function tmClip(f) {                                   // {buffer for playing here, url once saved on the stage}
+  if (!f || f.length < pcmRate * 0.25) return null;
+  const ab = audioCtx.createBuffer(1, f.length, pcmRate); ab.copyToChannel(f, 0);
+  const c = { buffer: ab, url: "" };
+  if (live) fetch(SRC + "/clip", { method: "POST", headers: { "x-session-token": token }, body: tmWav(f) })
+    .then(r => r.json()).then(d => { c.url = d.url || ""; tmSave(); }).catch(() => {});
+  return c;
+}
+function tmPlay(clips) {                               // your own voice, one clip after another, to viewers too
+  stopVoice();
+  let at = audioCtx.currentTime + 0.15;
+  for (const c of clips.filter(Boolean)) {
+    const src = audioCtx.createBufferSource(); src.buffer = c.buffer;
+    const g = audioCtx.createGain(); g.gain.value = 1.2; src.connect(g); g.connect(sfxOut);
+    src.start(at); at += c.buffer.duration + 0.35;
+  }
+  voiceUntil = performance.now() + (at - audioCtx.currentTime) * 1000 + 600;   // don't count it as you talking
+}
+function tmNow() { return Date.now() / 1000; }
+function tmCaption(text, lag) {                       // remember when each caption was said, to name the items
+  TM.caps.push({ end: tmNow() - (typeof lag === "number" ? lag : 1.5), text });
+  if (TM.caps.length > 80) TM.caps.shift();
+  (TM.pending || []).slice().forEach(it => tmLabel(it, false));
+}
+function tmNewItem(kind) {                             // Space after saying something: it becomes an item
+  const f = tmTrim(tmJoin(TM.buf));
+  const start = TM.capStart, end = tmNow();
+  TM.buf = []; TM.capStart = end; TM.spoke = false;
+  if (!f) { warn("Didn't hear anything - say it, then press Space.", 2500); return null; }
+  const it = { id: ++TM.seq, label: "", clip: tmClip(f), pic: null, picUrl: "", picN: 0, start, end, state: "new",
+               time: 0, sessions: [], subs: [], last: null };
+  TM.pending = (TM.pending || []).concat([it]);
+  setTimeout(() => tmLabel(it, true), 6000);
+  tmLabel(it, false);
+  return it;
+}
+function tmLabel(it, final) {                         // what Whisper heard while you said it -> its name and picture
+  if (it.label || !TM.pending.includes(it)) return;
+  const later = TM.caps.some(c => c.end > it.end + 0.8);
+  if (!final && !later) return;
+  const mine = TM.caps.filter(c => !c.used && c.end > it.start - 0.3 && c.end <= it.end + 0.8);
+  mine.forEach(c => c.used = true);                    // each caption names one item only
+  const words = mine.map(c => c.text).join(" ").replace(/[.,!?]+$/g, "").trim();
+  TM.pending = TM.pending.filter(x => x !== it);
+  it.label = words || `#${it.id}`;
+  tmPicture(it);
+  tmSave();
+}
+async function tmPicture(it) {
+  if (!live || !it.label || it.label.startsWith("#")) return;
+  try {
+    const d = await (await fetch(SRC + "/topicpic", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify({ text: it.label, n: it.picN }) })).json();
+    if (d.url) { it.pic = { img: loadPic(d.url), clip: !!d.clip }; it.picUrl = d.url; TM.flash = { it, at: performance.now() }; }
+    else if (it.picN > 0) { it.picN = 0; warn("No more pictures for that one - back to the first.", 2500); tmPicture(it); }
+    tmSave();
+  } catch (e) {}
+}
+let tmSaveTimer = 0;
+function tmSave() {                                    // the structure goes to the stage for the record and the book
+  clearTimeout(tmSaveTimer);
+  tmSaveTimer = setTimeout(() => {
+    if (!live) return;
+    const strip = it => ({ label: it.label, picture: it.picUrl, clip: it.clip ? it.clip.url : "", time: Math.round(it.time),
+      state: it.state, sessions: it.sessions, last_words: it.last ? it.last.url : "" });
+    const data = TM.topics.map(tp => ({ ...strip(tp), subtopics: tp.subs.map(strip) }));
+    fetch(SRC + "/topics", { method: "POST", headers: { "Content-Type": "application/json", "x-session-token": token },
+      body: JSON.stringify(data) }).catch(() => {});
+  }, 1500);
+}
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+function tmListTopics() {
+  TM.phase = "topics"; TM.items = []; TM.buf = []; TM.capStart = tmNow(); TM.cur = null; TM.sub = null;
+  TM.phaseEnd = tmNow() + tmMinutes() * 60; setTopic("");
+  TM.msg = "";
+}
+function tmListSubs() {
+  TM.phase = "subs"; TM.items = []; TM.buf = []; TM.capStart = tmNow() + 1.5;
+  TM.phaseEnd = tmNow() + TM_SUB_MINUTES * 60;
+  TM.cur.state = "active";
+  tmPlay([TM.cur.clip]);
+  setTopic(TM.cur.label);
+}
+function tmEndListing() {                              // fade the cards, then move on
+  if (TM.spoke && TM.buf.length && tmTrim(tmJoin(TM.buf))) {   // something said without Space: keep it
+    const it = tmNewItem(); if (it) tmAdd(it);
+  }
+  TM.fadeAt = performance.now();
+  const was = TM.phase; TM.phase = "fading";
+  setTimeout(() => { TM.fadeAt = 0; TM.items = []; was === "topics" ? tmNextTopic() : tmNextSub(); }, 1300);
+}
+function tmAdd(it) {
+  if (TM.phase === "topics") TM.topics.push(it);
+  else if (TM.cur) TM.cur.subs.push(it);
+  if (TM.phase === "topics" || TM.phase === "subs") TM.items.push(it);
+}
+function tmNextTopic() {
+  let open = TM.topics.filter(t => t.state === "new" || t.state === "active");
+  if (!open.length) open = TM.topics.filter(t => t.state === "parked").map(t => (t.state = "active", t));
+  if (!open.length) {                                  // everything covered: second passes, then a new round
+    const again = [];
+    TM.topics.forEach(t => t.subs.forEach(s => { if (s.state === "again") again.push([t, s]); }));
+    if (again.length) { const [t, s] = pick(again); TM.cur = t; return tmTalk(s, true); }
+    warn("Everything's covered - new round: list more topics.", 4000);
+    return tmListTopics();
+  }
+  TM.cur = pick(open);
+  if (!TM.cur.subs.length) return tmListSubs();
+  tmNextSub(true);
+}
+function tmNextSub(withTopicClip) {
+  const t = TM.cur; if (!t) return tmNextTopic();
+  let open = t.subs.filter(s => s.state === "new" && !s.skipped);
+  if (!open.length) { t.subs.forEach(s => s.skipped = false); open = t.subs.filter(s => s.state === "new"); }
+  if (!open.length) { t.state = "done"; tmSave(); return tmNextTopic(); }
+  tmTalk(pick(open), false, withTopicClip);
+}
+function tmTalk(sub, again, withTopicClip) {
+  TM.phase = "talk"; TM.sub = sub; TM.talkStart = tmNow(); TM.adding = false;
+  if (again) sub.state = "new";
+  tmPlay([withTopicClip || again ? TM.cur.clip : null, again && sub.last ? sub.last : null, sub.clip]);
+  setTopic(`${TM.cur.label} → ${sub.label}`);
+  if (live) pushFeed("topic", `${TM.cur.label} → ${sub.label}`);
+}
+function tmEndTalk(state) {                            // close this session: time, last words, state
+  const sub = TM.sub; if (!sub) return;
+  const secs = tmNow() - TM.talkStart;
+  if (secs > 2) {
+    sub.time += secs; TM.cur.time += secs;
+    sub.sessions.push({ start: Math.round(TM.talkStart - started), end: Math.round(tmNow() - started) });
+    const tail = tmTrim(tmJoin(pcm).slice(-Math.floor(pcmRate * 6)));   // your last few seconds, to restart from later
+    if (tail) sub.last = tmClip(tail);
+  }
+  if (state) sub.state = state;
+  TM.sub = null; tmSave();
+}
+function tmKey(e) {
+  if (!TM.on || !live || onBreak) return;
+  if (/INPUT|TEXTAREA|SELECT/.test((e.target || {}).tagName || "")) return;
+  const k = e.key, listing = TM.phase === "topics" || TM.phase === "subs";
+  if (k === " ") {
+    e.preventDefault();
+    if (listing) { const it = tmNewItem(); if (it) tmAdd(it); }
+    else if (TM.phase === "talk" && TM.adding) {      // finished saying a new subtopic
+      const it = tmNewItem(); if (it && TM.cur) { TM.cur.subs.push(it); warn("Subtopic added.", 1500); }
+      TM.adding = false;
+    } else if (TM.phase === "talk") { tmEndTalk(e.shiftKey ? "again" : "done"); tmNextSub(); }
+  } else if (k === "Enter" && listing) { e.preventDefault(); tmEndListing(); }
+  else if (k === "Backspace" && listing && TM.items.length) {
+    e.preventDefault(); const it = TM.items.pop();
+    if (TM.phase === "topics") TM.topics = TM.topics.filter(x => x !== it); else TM.cur.subs = TM.cur.subs.filter(x => x !== it);
+    warn("Removed the last one.", 1500); tmSave();
+  } else if ((k === "r" || k === "R")) {                // another picture
+    const it = listing ? TM.items[TM.items.length - 1] : TM.sub;
+    if (it) { it.picN++; tmPicture(it); }
+  } else if ((k === "s" || k === "S") && TM.phase === "talk" && !TM.adding) {   // skip for now
+    const sub = TM.sub; tmEndTalk(null); if (sub) sub.skipped = true; tmNextSub();
+  } else if ((k === "t" || k === "T") && TM.phase === "talk" && !TM.adding) {   // a different topic, come back later
+    tmEndTalk(null); if (TM.cur) TM.cur.state = "parked"; tmNextTopic();
+  } else if ((k === "n" || k === "N") && TM.phase === "talk" && !TM.adding) {   // a new subtopic, said now
+    TM.adding = true; TM.buf = []; TM.capStart = tmNow();
+  }
+}
+window.addEventListener("keydown", tmKey);
+window.addEventListener("keyup", e => { if (TM.on && live && (e.key === " " || e.key === "Enter")) e.preventDefault(); });
+function tmCard(it, x, y, size, alpha, label) {      // a topic's picture (or its name if there's none)
+  ctx.save(); ctx.globalAlpha = alpha;
+  const img = it.pic && it.pic.img;
+  if (img && img.complete && img.naturalWidth) {
+    const a = img.naturalWidth / img.naturalHeight, w = a >= 1 ? size : size * a, h = a >= 1 ? size / a : size;
+    if (!it.pic.clip) { ctx.fillStyle = "#fff"; ctx.fillRect(x - 3 + (size - w) / 2, y - 3 + (size - h) / 2, w + 6, h + 6); }
+    ctx.drawImage(img, x + (size - w) / 2, y + (size - h) / 2, w, h);
+  } else {
+    ctx.fillStyle = "rgba(255,255,255,0.85)"; ctx.fillRect(x, y, size, size);
+    ctx.fillStyle = "#555"; ctx.font = F(Math.max(10, size / 8)); ctx.textAlign = "center";
+    ctx.fillText(it.label ? "" : "…", x + size / 2, y + size / 2); ctx.textAlign = "left";
+  }
+  ctx.restore();
+  if (label !== false) {
+    ctx.save(); ctx.globalAlpha = alpha;
+    hudText((it.label || "…").slice(0, 28), x + size / 2, y + size + Math.max(13, size / 7), Math.max(11, Math.min(16, size / 6)), "center");
+    ctx.restore();
+  }
+}
+function drawTopicsMode(t) {
+  if (!TM.on || !started) return;
+  const nowS = tmNow();
+  const left = Math.max(0, TM.phaseEnd - nowS), clock = `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`;
+  // the time limit: ends the listing once you're not mid-sentence
+  if ((TM.phase === "topics" || TM.phase === "subs") && left <= 0 && !speakingNow) tmEndListing();
+  let a = 1;
+  if (TM.phase === "fading") a = Math.max(0, 1 - (performance.now() - TM.fadeAt) / 1200);
+  const listing = TM.phase === "topics" || TM.phase === "subs" || TM.phase === "fading";
+  if (listing) {
+    if (TM.phase === "topics") hudText(`LIST YOUR TOPICS · ${clock}`, PAGE.x / 2, 128, 26, "center");
+    if (TM.phase === "subs") hudText(`${(TM.cur.label || "").toUpperCase()}: WHAT'S IN IT? · ${clock}`, PAGE.x / 2, 128, 26, "center");
+    let y0 = 150;
+    if (TM.cur && (TM.phase === "subs" || (TM.phase === "fading" && TM.cur))) { tmCard(TM.cur, 18, 150, 110, a); y0 = 290; }
+    const n = TM.items.length, cols = n > 24 ? 6 : n > 12 ? 5 : 4, size = n > 24 ? 62 : n > 12 ? 74 : 88, gap = size + 26;
+    TM.items.forEach((it, i) => tmCard(it, 18 + (i % cols) * (size + 12), y0 + Math.floor(i / cols) * gap, size, a));
+  }
+  if (TM.phase === "talk") {
+    if (TM.cur) tmCard(TM.cur, 18, 150, 80, 1);
+    if (TM.sub) tmCard(TM.sub, 112, 150, 140, 1);
+    const mins = Math.floor((nowS - TM.talkStart) / 60);
+    if (TM.sub) hudText(`${mins} min on this`, 112 + 70, 330, 13, "center", "#ddd");
+    if (TM.adding) hudText("NEW SUBTOPIC: say it, then press Space", PAGE.x / 2, 128, 22, "center", "#ffd400");
+  }
+  if (TM.flash && TM.flash.it.pic) {                   // a new picture shows big for a moment, then joins the cards
+    const age = performance.now() - TM.flash.at;
+    if (age < 1400) { const s = 300; tmCard(TM.flash.it, (PAGE.x - s) / 2, (H - s) / 2 - 40, s, Math.min(1, (1400 - age) / 300), true); }
+    else TM.flash = null;
+  }
+  const keys = TM.phase === "talk" ? (TM.adding ? "Space: add it" : "Space: done · Shift+Space: again later · S: skip · T: other topic · N: new subtopic · R: other picture")
+    : "Space: after each one · Enter: done listing · Backspace: undo · R: other picture";
+  hudText(keys, 18, H - 34, 12, "left", "#ddd");
+}
+
 // ---------------------------------------------------------------- questions
 let question = "", questionAt = 0, lastAsk = 0, lastCallback = Date.now() / 1000, asking = false;
 
@@ -424,7 +679,7 @@ function checkPass(text) {          // "pass" right after a question: drop it an
   return false;
 }
 async function ask(manual = false) {
-  if (asking || onBreak) return;
+  if (asking || onBreak || TM.on) return;            // topics mode: only your own voice
   const url = $("ollamaUrl").value.trim();
   if (!url && !stageAI) { if (manual) warn("The AI interviewer is offline right now.", 4000); return; }
   const recent = transcript.slice(-4).map(l => l.text).join(" ");
@@ -969,6 +1224,8 @@ function frame() {
   const t = performance.now(), nowS = Date.now() / 1000;
   // school sounds coming out of the speakers mustn't count as talking: the louder they are, the higher the bar
   const speaking = analyser && !onBreak && t > voiceUntil && level() > AUDIO_THRESHOLD * (1 + school.level * 2.5);
+  speakingNow = !!speaking;
+  if (speaking && TM.on) TM.spoke = true;
   if (speaking) { silenceStart = null; alarmPlayed = false; pauseStart = null; }
   else if (!onBreak) { if (!silenceStart) silenceStart = nowS; if (!pauseStart) pauseStart = nowS; }
   let elapsed = 0;
@@ -1042,7 +1299,7 @@ function frame() {
   const runText = !started ? "not live" : runT >= TARGET ? `24 HOURS COMPLETE · ${fmt(runT)}` : `HOUR ${hourNow + 1} OF 24 · ${fmt(runT)}`;
   hudText(runText, 18, 40, 24);
   hudText(`${totalWords.toLocaleString()} words · ${pace()} per minute${onBreak ? " · break" : ""}`, 18, 63, 16);
-  updateTab(); updateGaze(t); drawAttention();
+  updateTab(); updateGaze(t); drawAttention(); drawTopicsMode(t);
   hudText(clock, W - 18, 40, 17, "right");
   hudText(live ? `${name} · ${viewers} watching` : name, W - 18, 61, 16, "right");
 
@@ -1124,7 +1381,7 @@ function connect(resume) {
       const m = JSON.parse(ev.data);
       if (!settled) { settled = true; return resolve(m); }
       if (m.ended) onEnded(m);
-      if (m.caption) onServerCaption(m.caption);
+      if (m.caption) { tmCaption(m.caption, m.lag); onServerCaption(m.caption); }
       if (m.chapter) onChapter(m.chapter);
       if (m.image) onImage(m.image);
       if (m.pile) onPile(m.pile);
@@ -1146,6 +1403,8 @@ async function goLive() {
   if (!r.server_captions && !whisper) startWhisper();
   live = true; ended = false; lastHourMarked = 0; lastAsk = Date.now() / 1000 - MIN_ASK_GAP + 20;
   startRecorder();
+  if ($("topicsMode").checked && !TM.on) { TM.on = true; TM.pending = []; tmListTopics(); }
+  try { document.activeElement && document.activeElement.blur(); } catch (e) {}   // so Space doesn't press a button
   $("breakBtn").disabled = false; $("stopBtn").disabled = false;
   setState("LIVE. Keep this tab open and visible.");
   pushFeed("status", `${name} started a run`);
@@ -1231,7 +1490,7 @@ $("startBtn").onclick = async () => {
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
   startDrawing(); scheduleGhost();
-  try { localStorage.lcGaze = $("gaze").checked ? "1" : "0"; } catch (e) {}
+  try { localStorage.lcGaze = $("gaze").checked ? "1" : "0"; localStorage.lcTopics = $("topicsMode").checked ? "1" : "0"; localStorage.lcTmMin = $("tmMinutes").value; } catch (e) {}
   if ($("gaze").checked) startFaceTracking();
   try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; localStorage.lcHq = $("hq").checked ? "1" : "0"; } catch (e) {}
   loadSchool();
@@ -1241,7 +1500,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, updateSchool, school, drawStrips, flashbackLook, drawStopwatch, attn };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, updateSchool, school, drawStrips, flashbackLook, drawStopwatch, attn, TM, tmKey };
 initSetup();
 })();
 </script>

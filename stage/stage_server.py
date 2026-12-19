@@ -956,7 +956,8 @@ def start_transcriber(model=None, device=None):
                     if len(caption_load) >= 4 and speech and work / speech > 0.85:
                         caption_strained(f"{work / speech:.2f}s of work per second of speech")
                 sure = msg.get("lp") is None or (msg.get("lp", 0) > -0.9 and msg.get("nsp", 0) < 0.6)
-                asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"], sure), MAIN_LOOP)
+                lag = float(msg.get("took") or 0) + 0.5      # roughly how long ago the phrase ended
+                asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"], sure, lag), MAIN_LOOP)
         captions_ok = False
         if shutting_down[0]:
             return
@@ -1057,7 +1058,7 @@ def write_hotwords(s):
         pass
 
 
-async def on_server_caption(text, sure=True):
+async def on_server_caption(text, sure=True, lag=0.0):
     s = current
     text = text.strip()
     if not s or not text or CAPTION_JUNK.match(text):
@@ -1082,7 +1083,7 @@ async def on_server_caption(text, sure=True):
         return
     remember_line(s, text, sure)
     add_feed_event(s, "caption", text)
-    await tell_streamer({"caption": text, "sure": sure})
+    await tell_streamer({"caption": text, "sure": sure, "lag": round(lag, 2)})
     if sure or len(text.split()) > 3:
         await pictures_from_text(s, text)
 
@@ -2129,6 +2130,135 @@ async def sound_file(name: str):
     if not re.match(r"^\d{2,9}\.mp3$", name) or not (SOUNDS / name).exists():
         return Response(status_code=404)
     return FileResponse(SOUNDS / name, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ---------------------------------------------------------------- Topics mode: pictures and voice clips for topics
+def topic_candidates(text):
+    """Things a spoken topic could be pictured as, best first: names/places, everyday things, then a search."""
+    found = mentions(text)
+    names = [m for m in found if m[0] == "name"]
+    things = [m for m in found if m[0] == "thing"]
+    whole = re.sub(r"[^\w' -]", "", text).strip()
+    out = names + things
+    if whole:
+        out.append(("thing", whole.lower(), "?" + whole))        # whole phrase: clipart, then a Wikipedia search
+    seen, uniq = set(), []
+    for c in out:
+        if (c[0], c[1]) not in seen:
+            seen.add((c[0], c[1]))
+            uniq.append(c)
+    return uniq[:8]
+
+
+def session_pic(s, pic, label):
+    """Copy a library picture into the run's folder; returns its URL."""
+    files = getattr(s, "pile_files", None)
+    if files is None:
+        s.pile_counts, s.pile_files, s.pile_queue, s.pile_urgent = {}, {}, asyncio.Queue(), []
+        files = s.pile_files
+    fkey = ("topic", pic["file"])
+    if fkey not in files:
+        d = s.dir / "pics"
+        d.mkdir(exist_ok=True)
+        ext = "svg" if pic["file"].endswith(".svg") else "jpg"
+        name = f"p{len(files) + 1:05d}.{ext}"
+        shutil.copyfile(LIBRARY / pic["file"], d / name)
+        files[fkey] = name
+        try:
+            with open(s.dir / "pile.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": now(), "label": label, "file": name, **{x: pic.get(x, "") for x in
+                                    ("title", "creator", "license", "source")}}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+    return f"/pic/{s.id}/{files[fkey]}"
+
+
+def streamer_session(request):
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    return s if s and secrets.compare_digest(tok, s.token) else None
+
+
+@app.post("/topicpic")
+async def topicpic(request: Request):
+    """A picture for a spoken topic. 'n' skips that many candidates (R = try another picture)."""
+    s = streamer_session(request)
+    if not s:
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    data = await request.json()
+    text, n = str(data.get("text", ""))[:200], int(data.get("n") or 0)
+    cands = topic_candidates(text)
+    tried = 0
+    for kind, label, search in cands:
+        tries = [("clip", label, search.lstrip("?"))] if kind == "thing" else []
+        tries.append((kind, label, search))
+        entry = None
+        for k, l, q in tries:
+            entry = await run_in_threadpool(lib_lookup, k, l, q)
+            if entry:
+                break
+        if not entry:
+            continue
+        for pic in entry["pics"][:3]:                 # places can offer a few different photos
+            if tried < n:
+                tried += 1
+                continue
+            url = await run_in_threadpool(session_pic, s, pic, label)
+            return {"url": url, "label": label, "clip": pic["file"].endswith(".svg"),
+                    "credit": f"{pic.get('creator') or 'unknown'}, {pic.get('license') or 'see source'}"}
+    return {"none": True}
+
+
+@app.post("/clip")
+async def save_clip(request: Request):
+    """A clip of the streamer's voice (a topic name, or the last words on a topic), kept with the run."""
+    s = streamer_session(request)
+    if not s:
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    body = await request.body()
+    if not body or len(body) > 8_000_000 or body[:4] != b"RIFF":
+        return JSONResponse({"error": "not a clip"}, status_code=400)
+    d = s.dir / "clips"
+    d.mkdir(exist_ok=True)
+    name = f"{len(list(d.glob('*.wav'))) + 1:05d}.wav"
+    (d / name).write_bytes(body)
+    return {"url": f"/clip/{s.id}/{name}"}
+
+
+@app.get("/clip/{sid}/{name}")
+async def get_clip(sid: str, name: str):
+    if not ID_RE.match(sid) or not re.match(r"^\d{5}\.wav$", name):
+        return Response(status_code=404)
+    if not ((current and current.id == sid) or sid in past_ids()):
+        return Response(status_code=404)
+    path = SESSIONS / sid / "clips" / name
+    if not path.exists():
+        return Response(status_code=404)
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.post("/topics")
+async def save_topics(request: Request):
+    """The streamer's topics and subtopics (names, pictures, clips, time spent), for the book and past page."""
+    s = streamer_session(request)
+    if not s:
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    body = await request.body()
+    if len(body) < 2_000_000:
+        try:
+            json.loads(body)
+            (s.dir / "topics.json").write_bytes(body)
+        except Exception:
+            return JSONResponse({"error": "bad"}, status_code=400)
+    return {"ok": True}
+
+
+@app.get("/topics/{sid}")
+async def get_topics(sid: str):
+    if not ID_RE.match(sid) or not ((current and current.id == sid) or sid in past_ids()):
+        return Response(status_code=404)
+    path = SESSIONS / sid / "topics.json"
+    return FileResponse(path, media_type="application/json") if path.exists() else JSONResponse([])
 
 
 @app.post("/mention")
