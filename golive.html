@@ -493,8 +493,8 @@ function scheduleGhost() {
 // ---------------------------------------------------------------- the frame (what viewers see)
 // Layout (1280x720): top line | camera (left) + document page (right) | two timeline strips (bottom)
 let silenceStart = null, alarmPlayed = false, pauseStart = null, lastTick = 0, lastHourMarked = 0;
-const TOP = 44, CAM_W = 800, MID_B = 596;                       // camera: x 0-800, y 44-596
-const DOC = { x: 800, w: 480 }, PAGE = { x: 838, y: 58, w: 404, h: 500, m: 30 };
+const TOP = 0, CAM_W = W, MID_B = H;                             // the camera fills the whole picture
+const PAGE = { x: W - 362, y: H - 30 - 424, w: 344, h: 418, m: 22 };  // the page floats bottom right
 const STRIP_X = 12, STRIP_W = W - STRIP_X - 128;                 // stopwatch on the right
 const F = px => `${px}px "Times New Roman", Times, serif`;
 const FI = px => `italic ${px}px "Times New Roman", Times, serif`;
@@ -537,7 +537,7 @@ function countWords(text) {
 const pace = () => Math.round(wordLog.reduce((a, b) => a + b.n, 0) / 5);
 
 // ---------- the document: pages that fill and turn, a new chapter each hour
-const BODY = 13, LH = 17;
+const BODY = 14, LH = 18;
 let page = { num: 1, chapter: 1, heading: "Hour 1", blocks: [] }, prevPage = null, turnAt = 0;
 let pagesDone = 0, lastIllus = 0, illusBusy = false;
 function layout(pg) {
@@ -614,15 +614,15 @@ async function maybeIllustrate(text) {
 function drawPage(pg, offsetX, alpha) {
   const { items } = layout(pg);
   ctx.save(); ctx.globalAlpha = alpha; ctx.translate(offsetX, 0);
+  ctx.translate(PAGE.x + PAGE.w / 2, PAGE.y + PAGE.h / 2); ctx.rotate(-0.012); ctx.translate(-PAGE.x - PAGE.w / 2, -PAGE.y - PAGE.h / 2);
   // stack of finished pages behind (gets thicker as the run goes on)
-  const edges = Math.min(8, Math.ceil(Math.log2(pg.num + 1)));
+  const edges = Math.min(5, Math.ceil(Math.log2(pg.num + 1)));
   for (let i = edges; i >= 1; i--) {
-    ctx.fillStyle = "#fff"; ctx.strokeStyle = "#bbb";
+    ctx.fillStyle = "rgba(255,255,255,0.75)"; ctx.strokeStyle = "rgba(0,0,0,0.25)";
     ctx.fillRect(PAGE.x + i * 3, PAGE.y + i * 3, PAGE.w, PAGE.h); ctx.strokeRect(PAGE.x + i * 3, PAGE.y + i * 3, PAGE.w, PAGE.h);
   }
-  ctx.fillStyle = "rgba(0,0,0,0.18)"; ctx.fillRect(PAGE.x + 4, PAGE.y + 4, PAGE.w, PAGE.h);   // shadow
-  ctx.fillStyle = "#fff"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
-  ctx.strokeStyle = "#999"; ctx.strokeRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
+  ctx.fillStyle = "rgba(0,0,0,0.25)"; ctx.fillRect(PAGE.x + 5, PAGE.y + 6, PAGE.w, PAGE.h);   // shadow
+  ctx.fillStyle = "rgba(255,255,255,0.93)"; ctx.fillRect(PAGE.x, PAGE.y, PAGE.w, PAGE.h);
   // header + footer like a document
   ctx.font = F(11); ctx.fillStyle = "#777";
   ctx.fillText(`LiveChallenge · ${name}`, PAGE.x + PAGE.m, PAGE.y + 20);
@@ -800,6 +800,62 @@ function drawStopwatch(cx, cy, r, secs) {         // the 60-second silence clock
   ctx.fillText(secs > 0 ? String(Math.floor(Math.min(secs, 99))) : "", cx, cy + r * 0.55);
   ctx.restore();
 }
+function hudText(text, x, y, size, align, color) {   // white text with a soft dark outline: readable over video
+  ctx.save(); ctx.font = F(size); ctx.textAlign = align || "left";
+  ctx.lineJoin = "round"; ctx.lineWidth = Math.max(3, size / 5); ctx.strokeStyle = "rgba(0,0,0,0.75)";
+  ctx.strokeText(text, x, y); ctx.fillStyle = color || "#fff"; ctx.fillText(text, x, y); ctx.restore();
+}
+const grainCv = document.createElement("canvas"); grainCv.width = grainCv.height = 256;
+(() => { const g = grainCv.getContext("2d"), id = g.createImageData(256, 256);
+  for (let i = 0; i < id.data.length; i += 4) { const v = Math.random() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; }
+  g.putImageData(id, 0, 0); })();
+function flashbackLook(x) {                       // the silence makes the picture old: grey, sepia, grain, dark edges
+  if (x <= 0) return;
+  ctx.save();
+  ctx.globalCompositeOperation = "saturation"; ctx.globalAlpha = Math.min(1, x * 1.1); ctx.fillStyle = "#808080"; ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "color"; ctx.globalAlpha = x * 0.35; ctx.fillStyle = "#704214"; ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "overlay"; ctx.globalAlpha = x * 0.45;
+  const ox = Math.random() * 256, oy = Math.random() * 256;
+  ctx.fillStyle = ctx.createPattern(grainCv, "repeat"); ctx.translate(-ox, -oy); ctx.fillRect(0, 0, W + 256, H + 256); ctx.translate(ox, oy);
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+  const v = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, W * 0.62);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, `rgba(0,0,0,${x * 0.75})`); ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+}
+// the timelines as thin bands on the picture's edges: the whole run along the top, the last 10 minutes along the bottom
+function drawBands(silentFor) {
+  const nowI = started ? Math.floor((Date.now() / 1000 - started) / SLICE) : -1;
+  ctx.save();
+  // top edge: 24 hours, 2-minute slices, brighter = more talking
+  const per = 60, n2 = Math.ceil(TARGET / SLICE / per), bw2 = W / n2;
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(0, 0, W, 7);
+  for (let k = 0; k <= Math.min(n2 - 1, Math.floor(nowI / per)); k++) {
+    let sp = 0, nn = 0, br = 0;
+    for (let i = k * per; i < (k + 1) * per && i <= nowI; i++) { if (sliceN[i]) { sp += sliceVal(i); nn++; } br |= sliceBreak[i]; }
+    ctx.fillStyle = br ? "rgba(150,150,150,0.9)" : `rgba(255,255,255,${0.25 + (nn ? sp / nn : 0) * 0.75})`;
+    ctx.fillRect(k * bw2, 0, Math.ceil(bw2), 7);
+  }
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  for (let h = 6; h < 24; h += 6) ctx.fillRect((h / 24) * W, 0, 1, 10);
+  for (const qt of questionTimes) { ctx.fillStyle = "#000"; ctx.fillRect((qt / TARGET) * W, 7, 1, 3); }
+  for (const tp of topicTimes) { ctx.fillStyle = "#ffd400"; ctx.fillRect((tp.t / TARGET) * W - 1, 0, 3, 12); }
+  if (nowI >= 0) { ctx.fillStyle = "#e00"; ctx.fillRect(Math.min(1, nowI * SLICE / TARGET) * W - 1, 0, 3, 12); }
+  // bottom edge: last 10 minutes, scrolling; the current silence shows as a growing bar
+  const bh = 24, y0 = H - bh, n1 = 300, bw = W / n1;
+  ctx.fillStyle = "rgba(0,0,0,0.4)"; ctx.fillRect(0, y0, W, bh);
+  for (let k = 0; k < n1; k++) {
+    const i = nowI - (n1 - 1 - k); if (i < 0) continue;
+    if (sliceBreak[i]) { ctx.fillStyle = "rgba(150,150,150,0.8)"; ctx.fillRect(k * bw, y0 + 4, bw, bh - 8); continue; }
+    const v = sliceVal(i); ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillRect(k * bw, H - 3 - Math.max(1, v * (bh - 7)), Math.max(1, bw - 0.6), Math.max(1, v * (bh - 7)));
+  }
+  if (silentFor > 2 && nowI >= 0) {
+    const span = Math.min(n1, Math.ceil(silentFor / SLICE)), a = Math.min(1, silentFor / SILENCE_LIMIT);
+    ctx.fillStyle = silentFor >= SILENCE_LIMIT ? "rgba(220,0,0,0.9)" : `rgba(220,0,0,${0.2 + a * 0.6})`;
+    ctx.fillRect((n1 - span) * bw, y0, span * bw, 3);
+  }
+  ctx.restore();
+}
 function drawStrips(silentFor, elapsed) {
   const y0 = MID_B, nowI = started ? Math.floor((Date.now() / 1000 - started) / SLICE) : -1;
   ctx.fillStyle = "#fff"; ctx.fillRect(0, y0, W, H - y0);
@@ -882,16 +938,8 @@ function frame() {
         ctx.drawImage(cam, (iw - vw * s2) / 2, iy + (ih - vh * s2) / 2, vw * s2, vh * s2);
       }
       ctx.restore();
-      if (pileHasGif) {                                  // KLIPY asks for its name to be shown with its GIFs
-        ctx.font = F(12); const kt = "GIFs by KLIPY", kw = ctx.measureText(kt).width;
-        ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(CAM_W - kw - 18, MID_B - 22, kw + 12, 18);
-        ctx.fillStyle = "#fff"; ctx.fillText(kt, CAM_W - kw - 12, MID_B - 9);
-      }
-      if (pileCredit && t < pileCredit.until) {          // credit for the newest picture
-        ctx.font = F(12); ctx.fillStyle = "rgba(0,0,0,0.6)"; const tw = ctx.measureText(pileCredit.text).width;
-        ctx.fillRect(6, MID_B - 22, tw + 12, 18); ctx.fillStyle = "#fff"; ctx.fillText(pileCredit.text, 12, MID_B - 9);
-      }
     }
+    flashbackLook(ratio);                              // the longer the silence, the older the picture looks
   }
   if (!onBreak) {
     ctx.save(); ctx.beginPath(); ctx.rect(0, TOP, CAM_W, CH); ctx.clip();
@@ -912,22 +960,18 @@ function frame() {
     }
     if (question) {                                               // the interviewer's question
       const age = t - questionAt, a = age > 25000 ? Math.max(0, 1 - (age - 25000) / 1500) : 1;
-      if (a > 0) { ctx.globalAlpha = a; ctx.font = F(32); box(wrap(question, CAM_W * 0.8), CAM_W / 2, TOP + CH * 0.72, 32, 18, 12); ctx.globalAlpha = 1; }
+      if (a > 0) { ctx.globalAlpha = a; ctx.font = F(30); box(wrap(question, PAGE.x - 120), PAGE.x / 2, H * 0.74, 30, 18, 12); ctx.globalAlpha = 1; }
       else question = "";
     }
-    if (topic) {                                                  // the topic banner across the top of the camera
-      ctx.font = F(26); const mins = Math.floor((Date.now() / 1000 - topicAt) / 60);
-      const label = topic.toUpperCase(), lw = ctx.measureText(label).width;
-      ctx.fillStyle = "rgba(255,255,255,0.92)"; ctx.fillRect(0, TOP, CAM_W, 42);
-      ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.fillText(label, CAM_W / 2, TOP + 30);
-      ctx.font = F(14); ctx.fillStyle = "#555"; ctx.textAlign = "left";
-      ctx.fillText(mins < 1 ? "new topic" : `${mins} min`, CAM_W / 2 + lw / 2 + 12, TOP + 29);
+    if (topic) {                                                  // the topic, floating at the top
+      const mins = Math.floor((Date.now() / 1000 - topicAt) / 60);
+      hudText(topic.toUpperCase(), W / 2, 62, 38, "center");
+      hudText(mins < 1 ? "new topic" : `${mins} min on this`, W / 2, 86, 15, "center", "#ddd");
     }
     ctx.restore();
   }
 
-  // the document panel
-  ctx.fillStyle = "#e4e4e4"; ctx.fillRect(DOC.x, TOP, DOC.w, MID_B - TOP);
+  // the page, floating bottom right
   const runT = started ? nowS - started : 0, hourNow = Math.floor(runT / 3600);
   if (started && runT >= TARGET && Math.floor(nowS / 30) % 10 === 0) drawCollage();   // 30 s of every 5 min once complete
   else {
@@ -936,16 +980,23 @@ function frame() {
     else drawPage(page, 0, 1);
   }
 
-  // top line
-  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, TOP);
-  ctx.strokeStyle = "#000"; ctx.beginPath(); ctx.moveTo(0, TOP - 0.5); ctx.lineTo(W, TOP - 0.5); ctx.stroke();
+  // corners: run clock and words top left, real time and viewers top right
   const clock = new Date().toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short" });
-  const runText = !started ? "not live" : runT >= TARGET ? `24 hours complete · ${fmt(runT)}` : `hour ${hourNow + 1} of 24 · ${fmt(runT)}`;
-  const top = [runText, clock, `${totalWords.toLocaleString()} words · ${pace()} per minute`,
-               onBreak ? "break" : speaking ? "speaking" : `silence ${elapsed.toFixed(1)}s`, live ? `${name} · ${viewers} watching` : name].join("   |   ");
-  ctx.font = F(19); ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.fillText(top, W / 2, 28); ctx.textAlign = "left";
+  const runText = !started ? "not live" : runT >= TARGET ? `24 HOURS COMPLETE · ${fmt(runT)}` : `HOUR ${hourNow + 1} OF 24 · ${fmt(runT)}`;
+  hudText(runText, 18, 40, 24);
+  hudText(`${totalWords.toLocaleString()} words · ${pace()} per minute${onBreak ? " · break" : ""}`, 18, 63, 16);
+  hudText(clock, W - 18, 40, 17, "right");
+  hudText(live ? `${name} · ${viewers} watching` : name, W - 18, 61, 16, "right");
 
-  drawStrips(silentFor, elapsed);
+  drawBands(silentFor);
+  if (elapsed > 0 && !onBreak) {                     // the stopwatch only appears while you're silent
+    ctx.save(); ctx.globalAlpha = Math.min(1, elapsed / 1.5);
+    drawStopwatch(84, H - 24 - 78, 54, elapsed); ctx.restore();
+  }
+  if (pileHasGif || (pileCredit && t < pileCredit.until)) {   // credits, small, just left of the page
+    const parts = [pileCredit && t < pileCredit.until ? pileCredit.text : "", pileHasGif ? "GIFs by KLIPY" : ""].filter(Boolean);
+    hudText(parts.join("  ·  "), PAGE.x - 14, H - 34, 12, "right", "#eee");
+  }
 
   // sounds + markers
   updateSchool(onBreak || !started ? 0 : elapsed);
@@ -1129,7 +1180,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v, updateSchool, school, drawStrips };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v, updateSchool, school, drawStrips, flashbackLook, drawStopwatch };
 initSetup();
 })();
 </script>
