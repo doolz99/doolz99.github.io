@@ -56,10 +56,11 @@
 
   <details>
     <summary>Advanced</summary>
-    <p>Use your own Ollama (on this computer) to phrase the questions:<br>
+    <p>The interviewer uses the stage's AI when it's on, otherwise the built-in question system.
+      To use your own Ollama on this computer instead:<br>
       URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26">
       model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
-    <p>Leave blank to use the built-in question system.</p>
+    <p>Leave blank to use the stage's AI.</p>
   </details>
 </div>
 
@@ -94,7 +95,7 @@ let SRC = null, TARGET = 24 * 3600;
 let name = "", token = null, sessionId = null, started = null;
 let live = false, ended = false, userStopping = false, onBreak = false, breakStart = 0;
 let ws = null, recorder = null, recStream = null, reconnectUntil = 0;
-let viewers = 0;
+let viewers = 0, stageAI = false;
 
 // ---------------------------------------------------------------- find the stage
 async function findStage() {
@@ -117,6 +118,7 @@ async function initSetup() {
   try {
     const st = await stageStatus();
     TARGET = st.target || TARGET;
+    stageAI = !!st.ai;
     if (st.state !== "idle") {
       $("stageInfo").innerHTML = `<b>${esc(st.name)}</b> is live right now (hour ${Math.floor(st.elapsed / 3600)}). Only one person at a time — <a href="live.html" style="color:#9cf">watch</a>.`;
     } else {
@@ -208,8 +210,13 @@ function sendWindow() {
   const chunks = pcm.slice(-need);
   let len = 0; for (const c of chunks) len += c.length;
   const merged = new Float32Array(len); let o = 0; for (const c of chunks) { merged.set(c, o); o += c.length; }
-  let rms = 0; for (let i = 0; i < merged.length; i += 8) rms += merged[i] * merged[i];
-  if (Math.sqrt(rms / (merged.length / 8)) < 0.006) { lastWindowText = ""; return; }   // nothing said: skip
+  // Skip if nothing was said: no 100 ms stretch in the window loud enough to count as speaking.
+  const block = Math.floor(pcmRate / 10); let loud = false;
+  for (let s0 = 0; s0 + block <= merged.length && !loud; s0 += block) {
+    let e = 0; for (let i = s0; i < s0 + block; i += 4) e += merged[i] * merged[i];
+    if (Math.sqrt(e / (block / 4)) > AUDIO_THRESHOLD) loud = true;
+  }
+  if (!loud) { lastWindowText = ""; return; }
   const ratio = pcmRate / 16000, outLen = Math.floor(merged.length / ratio), out = new Float32Array(outLen);
   for (let i = 0; i < outLen; i++) out[i] = merged[Math.floor(i * ratio)];
   whisperBusy = true;
@@ -257,9 +264,26 @@ async function ask() {
     lastQuestion: question, minutesSinceCallback: (nowS - lastCallback) / 60
   });
   let q = q0;
+  const recent = transcript.slice(-4).map(l => l.text).join(" ");
   const url = $("ollamaUrl").value.trim();
-  if (url) q = await LCQuestions.ollamaRephrase(url, $("ollamaModel").value.trim() || "dolphin-mistral", move,
-                                                transcript.slice(-3).map(l => l.text).join(" "), q0);
+  if (url) {
+    q = await LCQuestions.ollamaRephrase(url, $("ollamaModel").value.trim() || "dolphin-mistral", move, recent, q0);
+  } else if (stageAI && live && recent.split(/\s+/).length >= 4) {
+    // AI on the stage laptop. Falls back to the built-in question if it's slow or offline.
+    const olderPool = transcript.slice(0, -6).filter(l => l.text.split(/\s+/).length >= 6);
+    const older = olderPool.length ? olderPool[Math.floor(Math.random() * olderPool.length)].text : "";
+    try {
+      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 70000);
+      const r = await fetch(SRC + "/ask", {
+        method: "POST", signal: ctl.signal,
+        headers: { "Content-Type": "application/json", "x-session-token": token },
+        body: JSON.stringify({ move, recent, older, last_question: question })
+      });
+      clearTimeout(timer);
+      const d = await r.json();
+      if (d.question) q = d.question;
+    } catch (e) {}
+  }
   if (move === "callback") lastCallback = nowS;
   question = q; questionAt = performance.now(); lastAsk = nowS; wordsSinceQuestion = 0;
   speak(q);
@@ -524,7 +548,7 @@ function pushFeed(type, text) {
 }
 setInterval(async () => {
   if (!SRC) return;
-  try { const st = await stageStatus(); viewers = st.text_viewers || 0; } catch (e) {}
+  try { const st = await stageStatus(); viewers = st.text_viewers || 0; stageAI = !!st.ai; } catch (e) {}
 }, 10000);
 
 // ---------------------------------------------------------------- ui helpers

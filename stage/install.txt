@@ -113,6 +113,38 @@ if (-not (Test-Path "$Dir\ffmpeg.exe")) {
 }
 Ok "ffmpeg.exe"
 
+# ------------------------------------------------------------ AI interviewer (optional)
+Say "AI interviewer (Ollama + dolphin-mistral, about 4 GB)"
+function Find-Ollama {
+    $c = Get-Command ollama -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $p = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+    if (Test-Path $p) { return $p }
+    return $null
+}
+$ol = Find-Ollama
+if ($ol -or (YesNo "Install the AI interviewer? Without it, the built-in questions are used")) {
+    if (-not $ol) {
+        Note "Installing Ollama..."
+        $inst = Join-Path $env:TEMP "OllamaSetup.exe"
+        Get-File "https://ollama.com/download/OllamaSetup.exe" $inst
+        Start-Process $inst -ArgumentList "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES" -Wait
+        $ol = Find-Ollama
+    }
+    if ($ol) {
+        try { Invoke-RestMethod "http://127.0.0.1:11434/api/tags" -TimeoutSec 3 | Out-Null }
+        catch { Start-Process $ol -ArgumentList "serve" -WindowStyle Hidden; Start-Sleep -Seconds 6 }
+        Note "Downloading the AI model (about 4 GB - this can take a while)..."
+        $ErrorActionPreference = "Continue"
+        & $ol pull dolphin-mistral
+        $pullOk = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = "Stop"
+        if ($pullOk) { Ok "AI interviewer ready" } else { Note "The model didn't finish downloading - run this setup again later." }
+    } else {
+        Note "Ollama didn't install - the built-in questions will be used."
+    }
+}
+
 # ------------------------------------------------------------ 3. Where recordings go
 Say "3/6  Where to keep recordings (about 9 GB per finished 24-hour run)"
 $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 20GB } | Sort-Object Free -Descending

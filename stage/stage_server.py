@@ -35,6 +35,9 @@ DEFAULT_CONFIG = {
     "target_hours": 24,
     "grace_seconds": 120,
     "min_free_gb": 15,
+    "ollama_url": "http://127.0.0.1:11434",
+    "ollama_model": "dolphin-mistral",   # smaller/faster options: "llama3.2:3b", "qwen2.5:3b"
+    "ai_timeout_seconds": 60,
 }
 
 
@@ -232,10 +235,10 @@ lock = asyncio.Lock()
 def status_dict():
     s = current
     if not s:
-        return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers)}
+        return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok}
     counted = (s.last_data if s.state == "grace" else now()) - s.started
     return {"state": s.state, "name": s.name, "session_id": s.id, "started": s.started,
-            "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers)}
+            "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok}
 
 
 def remove_dir(path: Path):
@@ -323,6 +326,98 @@ def recover_unfinished():
             print(f"!! Could not check {d}: {e}")
 
 
+# ---------------------------------------------------------------- AI interviewer (Ollama on this laptop)
+
+OLLAMA = CFG["ollama_url"].rstrip("/")
+AI_MODEL = CFG["ollama_model"]
+ai_ok = False                    # model installed and Ollama answering
+ai_busy = asyncio.Lock()
+
+MOVE_INSTRUCTIONS = {
+    "deepen": "Ask why, or what is underneath what they just said.",
+    "concrete": "Ask for one specific, concrete example of what they just said.",
+    "now": "Ask what they are aware of or feeling in this exact moment.",
+    "callback": "Connect the earlier thing they said with what they are saying now.",
+    "echo": "Repeat a few of their own words back as a short, pointed question.",
+    "bank": "Ask an open, personal question that helps you understand them.",
+}
+
+
+def ollama_call(path, body=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(OLLAMA + path, data=data, method="POST" if data else "GET",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def check_ai():
+    global ai_ok
+    try:
+        tags = ollama_call("/api/tags", timeout=5)
+        names = {m.get("name", "") for m in tags.get("models", [])}
+        ai_ok = any(n == AI_MODEL or n.split(":")[0] == AI_MODEL.split(":")[0] for n in names)
+        if not ai_ok:
+            print(f"!! Ollama is running but the model '{AI_MODEL}' isn't installed (run: ollama pull {AI_MODEL}).")
+    except Exception:
+        ai_ok = False
+    return ai_ok
+
+
+def start_ollama_if_needed():
+    if check_ai():
+        print(f"AI interviewer: {AI_MODEL} ready.")
+        return
+    exe = shutil.which("ollama")
+    if not exe:
+        cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+        exe = str(cand) if cand.exists() else None
+    if not exe:
+        print("AI interviewer: Ollama not installed - using the built-in question system.")
+        return
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        children.append(subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, creationflags=flags))
+    except OSError:
+        pass
+    for _ in range(20):
+        time.sleep(1)
+        if check_ai():
+            print(f"AI interviewer: {AI_MODEL} ready.")
+            return
+    print("AI interviewer: not available - using the built-in question system.")
+
+
+def warm_up_ai():
+    """Load the model into memory when someone goes live, so the first question isn't slow."""
+    if not ai_ok:
+        return
+    try:
+        ollama_call("/api/generate", {"model": AI_MODEL, "prompt": "", "keep_alive": "60m"}, timeout=120)
+    except Exception:
+        pass
+
+
+def ask_ai(move, recent, older, last_question):
+    instruction = MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["bank"])
+    prompt = ("You are a calm, curious interviewer in a 24-hour live challenge where someone thinks out loud. "
+              "You are not judging them. Be direct but human. The transcript may contain speech-to-text "
+              "errors; ignore garbled words.\n"
+              f'Recent speech: "{recent[-900:]}"\n'
+              + (f'Something they said earlier: "{older[-300:]}"\n' if older else "")
+              + (f'Do NOT repeat this previous question: "{last_question}"\n' if last_question else "")
+              + f"{instruction}\nReply with exactly ONE short question. No preamble, no explanation, no quotes.")
+    out = ollama_call("/api/generate", {
+        "model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": "60m",
+        "options": {"num_predict": 48, "temperature": 0.8},
+    }, timeout=CFG["ai_timeout_seconds"])
+    line = next((l.strip() for l in (out.get("response") or "").splitlines() if l.strip()), "")
+    line = re.sub(r"^(question|follow-?up question|q)\s*[:\-]\s*", "", line, flags=re.I)
+    line = line.strip("\"'` ")
+    return line[:240]
+
+
 # ---------------------------------------------------------------- app
 
 from contextlib import asynccontextmanager
@@ -331,7 +426,14 @@ from contextlib import asynccontextmanager
 @asynccontextmanager
 async def lifespan(_app):
     task = asyncio.create_task(grace_watcher())
+
+    async def ai_watch():          # notice if Ollama starts/stops later
+        while True:
+            await asyncio.sleep(120)
+            await run_in_threadpool(check_ai)
+    ai_task = asyncio.create_task(ai_watch())
     yield
+    ai_task.cancel()
     task.cancel()
 
 
@@ -383,6 +485,7 @@ async def ingest(ws: WebSocket):
                     return await ws.close()
                 s = current = Session(name)
                 reset_feed(s)
+                publish_async(warm_up_ai)
             s.ws_connected = True
             s.ws = ws
             s.start_ffmpeg()
@@ -558,6 +661,30 @@ async def feed_post(request: Request):
     except Exception as e:
         print("!! transcript write failed:", e)
     return {"ok": True}
+
+
+@app.post("/ask")
+async def ask(request: Request):
+    s = current
+    tok = request.headers.get("x-session-token", "")
+    if not s or not secrets.compare_digest(tok, s.token):
+        return JSONResponse({"error": "not the live streamer"}, status_code=403)
+    if not ai_ok:
+        return {"fallback": True, "reason": "ai offline"}
+    if ai_busy.locked():
+        return {"fallback": True, "reason": "busy"}
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    async with ai_busy:
+        try:
+            q = await run_in_threadpool(ask_ai, str(data.get("move", "bank")), str(data.get("recent", "")),
+                                        str(data.get("older", "")), str(data.get("last_question", "")))
+        except Exception as e:
+            print("!! AI question failed:", e)
+            return {"fallback": True, "reason": "error"}
+    return {"question": q} if q else {"fallback": True, "reason": "empty"}
 
 
 def sse(event):
@@ -742,6 +869,7 @@ def main():
     print(f"LiveChallenge stage - recordings in {DATA}")
     print(f"Keep rule: {TARGET_SECONDS/3600:g} h   Reconnect grace: {GRACE_SECONDS}s   ffmpeg: {FFMPEG}")
     recover_unfinished()
+    start_ollama_if_needed()
     if "--no-tunnel" not in sys.argv:
         start_tunnel()
     try:
