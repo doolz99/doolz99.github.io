@@ -12,6 +12,7 @@
 <div id="player" style="display:none">
 <p id="note"></p>
 <video id="video" width="854" controls playsinline style="max-width:100%"></video>
+<p id="bookLink"></p>
 <div id="chapters"></div>
 <p>Transcript (click a line to jump there):</p>
 <div id="tr"></div>
@@ -43,6 +44,7 @@
   $("title").textContent = `- ${run.name}, ${fmtDur(run.duration)}, ${new Date(run.started).toLocaleDateString()}`;
   document.title = `LiveChallenge — ${run.name}`;
   const startEpoch = new Date(run.started).getTime() / 1000;
+  $("bookLink").innerHTML = `<a href="book.html?id=${encodeURIComponent(id)}">read it as a book (save as PDF or text)</a>`;
 
   // transcript (stored on this site, always available)
   try {

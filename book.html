@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveChallenge - book</title>
+<style>
+  body { text-align: center; font-family: "Times New Roman", Times, serif; }
+  #book { text-align: left; background: #fff; max-width: 150mm; margin: 0 auto 40px; padding: 16mm;
+          box-shadow: 0 1px 6px rgba(0,0,0,.35); font-size: 11pt; line-height: 1.4; }
+  #book h1 { font-size: 20pt; font-weight: normal; text-align: center; margin: 30mm 0 4mm; }
+  #book .sub { text-align: center; color: #555; font-size: 10pt; }
+  #book h2 { font-size: 16pt; font-weight: normal; margin: 0 0 1mm; }
+  #book .ct { color: #555; font-size: 10pt; margin: 0 0 5mm; }
+  #book .cover { display: block; max-width: 100%; max-height: 70mm; margin: 0 0 5mm; }
+  #book p { margin: 0 0 2.4mm; text-align: justify; }
+  #book p.q { font-style: italic; }
+  #book p.mark { text-align: center; color: #666; font-size: 9pt; letter-spacing: 1px; }
+  #book section { margin-top: 14mm; }
+  @page { size: 150mm 186mm; margin: 16mm 15mm 16mm;
+          @bottom-center { content: counter(page); font: 9pt "Times New Roman", serif; color: #555; } }
+  @page :first { @bottom-center { content: none; } }
+  @media print {
+    body { background: #fff; margin: 0; }
+    .noprint { display: none; }
+    #book { box-shadow: none; padding: 0; max-width: none; margin: 0; }
+    #book .title { break-after: page; }
+    #book section { break-before: page; margin-top: 0; }
+  }
+  @media screen { body { background: #e4e4e4; } }
+</style>
+</head>
+<body>
+<div class="noprint">
+<p><a href="./">home</a> | <a href="past.html">past runs</a> | <a id="back" href="past.html">video</a></p>
+<p><button id="pdf" disabled>Save as PDF</button> <button id="txt" disabled>Download text</button></p>
+<p id="msg">Loading...</p>
+</div>
+<div id="book" style="display:none"></div>
+<script>
+(async () => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const fmtDur = s => `${Math.floor(s / 3600)}h ${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}m`;
+  const id = new URLSearchParams(location.search).get("id");
+  let runs = [], src = null;
+  try { runs = await (await fetch("past.json?t=" + Date.now(), { cache: "no-store" })).json(); } catch (e) {}
+  try { src = (await (await fetch("live-config.json?t=" + Date.now(), { cache: "no-store" })).json()).src; } catch (e) {}
+  const run = runs.find(r => r.id === id);
+  if (!run) { $("msg").textContent = "That run isn't here."; return; }
+  $("back").href = "past.html?id=" + encodeURIComponent(id);
+  document.title = `LiveChallenge - ${run.name}`;
+  let events = [];
+  try { events = (await (await fetch(run.transcript)).text()).split("\n").filter(Boolean).map(l => JSON.parse(l)); }
+  catch (e) { $("msg").textContent = "The transcript couldn't be loaded."; return; }
+
+  // Build the book: one chapter per hour, captions joined into paragraphs, questions in italics.
+  const start = new Date(run.started).getTime() / 1000;
+  const titles = {}; (run.chapters || []).forEach(c => titles[c.hour] = c);
+  const hours = [];                                        // [{hour, paras: [{kind, text}]}]
+  let lastT = 0;
+  for (const e of events) {
+    const hour = Math.min(24, Math.floor((e.t - start) / 3600) + 1);
+    if (hour < 1) continue;
+    let h = hours[hours.length - 1];
+    if (!h || h.hour !== hour) { h = { hour, paras: [] }; hours.push(h); }
+    const last = h.paras[h.paras.length - 1];
+    if (e.type === "caption") {
+      if (last && last.kind === "p" && e.t - lastT < 20 && last.text.length < 700) last.text += " " + e.text.trim();
+      else h.paras.push({ kind: "p", text: e.text.trim() });
+      lastT = e.t;
+    } else if (e.type === "question") { h.paras.push({ kind: "q", text: "Q: " + e.text }); lastT = 0; }
+    else if (e.type === "marker" && /SILENCE/.test(e.text)) { h.paras.push({ kind: "mark", text: e.text }); lastT = 0; }
+  }
+  const words = events.filter(e => e.type === "caption").reduce((n, e) => n + e.text.split(/\s+/).filter(Boolean).length, 0);
+  const date = new Date(run.started).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });
+
+  let html = `<div class="title"><h1>${esc(run.name)}</h1><p class="sub">LiveChallenge · ${date} · ${fmtDur(run.duration)} · ${words.toLocaleString()} words</p></div>`;
+  for (const h of hours) {
+    const c = titles[h.hour];
+    html += `<section><h2>Hour ${h.hour}</h2>${c && c.title && c.title !== "untitled" ? `<p class="ct">${esc(c.title)}</p>` : ""}`;
+    if (c && c.cover && src) html += `<img class="cover" alt="" src="${esc(src.replace(/\/+$/, ""))}/pic/${encodeURIComponent(id)}/cover_${String(h.hour).padStart(2, "0")}.jpg" onerror="this.remove()">`;
+    html += h.paras.map(p => `<p class="${p.kind}">${esc(p.text)}</p>`).join("") + "</section>";
+  }
+  $("book").innerHTML = html; $("book").style.display = "block";
+  // the name goes in the top corner of every printed page
+  const st = document.createElement("style");
+  st.textContent = `@page { @top-left { content: "LiveChallenge · ${run.name.replace(/["\\]/g, "")}"; font: 8pt "Times New Roman", serif; color: #777; } }
+                    @page :first { @top-left { content: none; } }`;
+  document.head.appendChild(st);
+  $("msg").textContent = `${hours.length} hours, ${words.toLocaleString()} words. "Save as PDF" opens the print window: choose "Save as PDF" as the printer.`;
+
+  $("pdf").disabled = $("txt").disabled = false;
+  $("pdf").onclick = () => window.print();
+  $("txt").onclick = () => {
+    const wrap = (t, n = 76) => t.split(/\s+/).reduce((ls, w) => { const l = ls[ls.length - 1]; if ((l + " " + w).trim().length > n) ls.push(w); else ls[ls.length - 1] = (l + " " + w).trim(); return ls; }, [""]).join("\r\n");
+    let out = `${run.name}\r\nLiveChallenge - ${date} - ${fmtDur(run.duration)} - ${words} words\r\n`;
+    for (const h of hours) {
+      const c = titles[h.hour];
+      out += `\r\n\r\n${"=".repeat(40)}\r\nHOUR ${h.hour}${c && c.title && c.title !== "untitled" ? " - " + c.title : ""}\r\n${"=".repeat(40)}\r\n\r\n`;
+      out += h.paras.map(p => p.kind === "mark" ? "        " + p.text : wrap(p.text)).join("\r\n\r\n");
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([out + "\r\n"], { type: "text/plain" }));
+    a.download = `LiveChallenge ${run.name.replace(/[^\w -]/g, "")} ${run.id}.txt`; a.click();
+  };
+})();
+</script>
+</body>
+</html>

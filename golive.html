@@ -377,14 +377,14 @@ function countWords(text) {
 const pace = () => Math.round(wordLog.reduce((a, b) => a + b.n, 0) / 5);
 
 // ---------- the document: pages that fill and turn, a new chapter each hour
-const BODY = 16, LH = 21;
+const BODY = 13, LH = 17;
 let page = { num: 1, chapter: 1, heading: "Hour 1", blocks: [] }, prevPage = null, turnAt = 0;
 let pagesDone = 0, lastIllus = 0, illusBusy = false;
 function layout(pg) {
   // returns { items: [{kind, text, font, x, y}], overflowAt: {block, line} | null }
   const items = [], cw = PAGE.w - PAGE.m * 2; let y = PAGE.y + PAGE.m + 22;
   const bottom = PAGE.y + PAGE.h - PAGE.m - 14;
-  if (pg.heading) { items.push({ kind: "h", text: pg.heading, font: F(24), y: y + 8 }); y += 40; }
+  if (pg.heading) { items.push({ kind: "h", text: pg.heading, font: F(20), y: y + 6 }); y += 34; }
   for (let b = 0; b < pg.blocks.length; b++) {
     const bl = pg.blocks[b];
     if (bl.type === "img") {
@@ -396,9 +396,9 @@ function layout(pg) {
     const lines = wrap(bl.type === "q" ? "Q: " + bl.text : bl.text, cw);
     for (let i = 0; i < lines.length; i++) {
       if (y + LH > bottom) return { items, overflowAt: { block: b, line: i, lines } };
-      items.push({ kind: bl.type, text: lines[i], font: bl.type === "q" ? FI(BODY) : F(BODY), y: y + 15 }); y += LH;
+      items.push({ kind: bl.type, text: lines[i], font: bl.type === "q" ? FI(BODY) : F(BODY), y: y + 12 }); y += LH;
     }
-    y += 7;                                                     // paragraph gap
+    y += 6;                                                     // paragraph gap
   }
   return { items, overflowAt: null };
 }
