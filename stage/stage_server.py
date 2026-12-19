@@ -1085,6 +1085,11 @@ async def on_server_caption(text, sure=True):
         await pictures_from_text(s, text)
 
 
+SHOW_FILLER = set("""it its that this these those them him her his they he she we you your me us my something
+anything everything nothing thing things stuff what whatever which who how why where there here one ones some
+again more all now then the a an of to for your what's that's it's what you got real quick please""".split())
+
+
 async def pictures_from_text(s, text):
     """'show me ...' requests first, otherwise everything picturable in what was said."""
     asks = []
@@ -1095,6 +1100,9 @@ async def pictures_from_text(s, text):
             q = ("gif of " + q) if gif and q.strip() else q
             q = re.sub(r"\s*\b(poster|picture|photo|image|pic)s?\b", "", q, flags=re.I).strip()
             q = re.sub(r"(\s+(?:and|then|please|now|for me|for us|real quick|quickly))+$", "", q, flags=re.I).strip()
+            words = re.findall(r"[a-z']+", q.lower())
+            if words and all(w in SHOW_FILLER or w in NOT_NAMES for w in words):
+                continue                           # "show me it", "show me that", "pull up something": nothing to show
             if len(q) > 1 and q.lower() not in [a.lower() for a in asks]:
                 asks.append(q)
     for q in asks[:2]:
