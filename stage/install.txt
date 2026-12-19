@@ -81,7 +81,8 @@ Ok "Server parts installed"
 # ------------------------------------------------------------ 2. Stage files
 Say "2/6  Stage program"
 Invoke-WebRequest "$Site/stage/stage_server.py" -OutFile "$Dir\stage_server.py" -UseBasicParsing
-Ok "stage_server.py"
+Invoke-WebRequest "$Site/stage/transcriber.py" -OutFile "$Dir\transcriber.py" -UseBasicParsing
+Ok "stage_server.py, transcriber.py"
 
 if (-not (Test-Path "$Dir\cloudflared.exe")) {
     Note "Downloading cloudflared (the free tunnel)..."
@@ -112,6 +113,85 @@ if (-not (Test-Path "$Dir\ffmpeg.exe")) {
     Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 Ok "ffmpeg.exe"
+
+# ------------------------------------------------------------ 3. Where recordings go
+Say "3/6  Where to keep recordings (about 9 GB per finished 24-hour run)"
+$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 20GB } | Sort-Object Free -Descending
+$best = ($drives | Where-Object { $_.Name -ne "C" } | Select-Object -First 1)
+if (-not $best) { $best = $drives | Select-Object -First 1 }
+$bestName = "C"; if ($best) { $bestName = $best.Name }
+foreach ($d in $drives) {
+    $label = (Get-Volume -DriveLetter $d.Name -ErrorAction SilentlyContinue).FileSystemLabel
+    Note ("{0}:  {1,6:N0} GB free   {2}" -f $d.Name, ($d.Free / 1GB), $label)
+}
+$letter = Read-Host "Drive letter for recordings [$bestName]"
+if ([string]::IsNullOrWhiteSpace($letter)) { $letter = $bestName }
+$letter = $letter.Trim().TrimEnd(':').ToUpper()
+$dataDir = "${letter}:\LiveChallenge"
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+$cfgPath = "$Dir\stage-config.json"
+$cfg = @{}
+if (Test-Path $cfgPath) { (Get-Content $cfgPath -Raw | ConvertFrom-Json).psobject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } }
+$cfg["data_dir"] = $dataDir
+$cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding ASCII
+Ok "Recordings go to $dataDir"
+
+# ------------------------------------------------------------ Live captions (Whisper medium)
+Say "Live captions (Whisper medium, about 1.5 GB)"
+# faster-whisper doesn't support the newest Pythons yet, so use whichever Python on this PC has it
+# (or can get it), newest first.
+function Test-Whisper($p) {
+    $ErrorActionPreference = "Continue"
+    & $p -c "import faster_whisper" 2>$null | Out-Null
+    $ok = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = "Stop"
+    return $ok
+}
+$pys = @()
+if (Get-Command py -ErrorAction SilentlyContinue) {
+    $ErrorActionPreference = "Continue"
+    $pys += (cmd /c "py -0p 2>nul") | ForEach-Object { ($_ -split '\s+')[-1] } | Where-Object { $_ -like "*python.exe" -and (Test-Path $_) }
+    $ErrorActionPreference = "Stop"
+}
+$base = Join-Path $env:LOCALAPPDATA "Programs\Python"
+if (Test-Path $base) { $pys += Get-ChildItem $base -Recurse -Filter python.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName } }
+$pys += $Py
+$pys = $pys | Where-Object { $_ -and ($_ -notmatch "\\venv\\|\\Scripts\\") } | Select-Object -Unique
+$WPy = $null
+foreach ($c in $pys) { if (Test-Whisper $c) { $WPy = $c; break } }
+if (-not $WPy) {
+    Note "Installing faster-whisper..."
+    foreach ($c in $pys) {
+        $ErrorActionPreference = "Continue"
+        & $c -m pip install --quiet --disable-pip-version-check --no-warn-script-location faster-whisper 2>&1 | Out-Null
+        $ErrorActionPreference = "Stop"
+        if (Test-Whisper $c) { $WPy = $c; break }
+    }
+}
+if (-not $WPy -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Note "Adding Python 3.12 for the captions (a couple of minutes)..."
+    $ErrorActionPreference = "Continue"
+    winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+    $p312 = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+    if (Test-Path $p312) { & $p312 -m pip install --quiet --disable-pip-version-check --no-warn-script-location faster-whisper 2>&1 | Out-Null }
+    $ErrorActionPreference = "Stop"
+    if ((Test-Path $p312) -and (Test-Whisper $p312)) { $WPy = $p312 }
+}
+if ($WPy) {
+    Ok "faster-whisper: $WPy"
+    Note "Downloading the Whisper medium model (about 1.5 GB, only the first time)..."
+    $ErrorActionPreference = "Continue"
+    & $WPy "$Dir\transcriber.py" --download medium.en
+    $ErrorActionPreference = "Stop"
+    $cfg = @{}
+    (Get-Content $cfgPath -Raw | ConvertFrom-Json).psobject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value }
+    $cfg["whisper_python"] = $WPy
+    $cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding ASCII
+    Ok "Live captions ready"
+} else {
+    Note "Couldn't set up faster-whisper - streamers' browsers will do captions instead."
+}
 
 # ------------------------------------------------------------ AI interviewer (optional)
 Say "AI interviewer (Ollama + dolphin-mistral, about 4 GB)"
@@ -144,29 +224,6 @@ if ($ol -or (YesNo "Install the AI interviewer? Without it, the built-in questio
         Note "Ollama didn't install - the built-in questions will be used."
     }
 }
-
-# ------------------------------------------------------------ 3. Where recordings go
-Say "3/6  Where to keep recordings (about 9 GB per finished 24-hour run)"
-$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 20GB } | Sort-Object Free -Descending
-$best = ($drives | Where-Object { $_.Name -ne "C" } | Select-Object -First 1)
-if (-not $best) { $best = $drives | Select-Object -First 1 }
-$bestName = "C"; if ($best) { $bestName = $best.Name }
-foreach ($d in $drives) {
-    $label = (Get-Volume -DriveLetter $d.Name -ErrorAction SilentlyContinue).FileSystemLabel
-    Note ("{0}:  {1,6:N0} GB free   {2}" -f $d.Name, ($d.Free / 1GB), $label)
-}
-$letter = Read-Host "Drive letter for recordings [$bestName]"
-if ([string]::IsNullOrWhiteSpace($letter)) { $letter = $bestName }
-$letter = $letter.Trim().TrimEnd(':').ToUpper()
-$dataDir = "${letter}:\LiveChallenge"
-New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-
-$cfgPath = "$Dir\stage-config.json"
-$cfg = @{}
-if (Test-Path $cfgPath) { (Get-Content $cfgPath -Raw | ConvertFrom-Json).psobject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } }
-$cfg["data_dir"] = $dataDir
-$cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding ASCII
-Ok "Recordings go to $dataDir"
 
 # ------------------------------------------------------------ 4. GitHub token
 Say "4/6  Connect to your website (so it always finds the stage)"
@@ -218,7 +275,7 @@ cd /d "%~dp0"
 title LiveChallenge stage - close this window to take the stage offline
 :run
 echo Checking for updates...
-powershell -NoProfile -Command "try { `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '$Site/stage/stage_server.py' -OutFile 'stage_server.new' -UseBasicParsing; if ((Get-Item 'stage_server.new').Length -gt 10000) { Move-Item -Force 'stage_server.new' 'stage_server.py'; 'Up to date.' } } catch { 'Update check failed - using the current version.' }"
+powershell -NoProfile -Command "try { `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '$Site/stage/stage_server.py' -OutFile 'stage_server.new' -UseBasicParsing; if ((Get-Item 'stage_server.new').Length -gt 10000) { Move-Item -Force 'stage_server.new' 'stage_server.py'; 'Up to date.' }; Invoke-WebRequest '$Site/stage/transcriber.py' -OutFile 'transcriber.new' -UseBasicParsing; if ((Get-Item 'transcriber.new').Length -gt 1000) { Move-Item -Force 'transcriber.new' 'transcriber.py' } } catch { 'Update check failed - using the current version.' }"
 "$Py" stage_server.py
 echo.
 echo The stage stopped. Restarting in 10 seconds - close this window to keep it off.

@@ -38,6 +38,9 @@ DEFAULT_CONFIG = {
     "ollama_url": "http://127.0.0.1:11434",
     "ollama_model": "dolphin-mistral",   # smaller/faster options: "llama3.2:3b", "qwen2.5:3b"
     "ai_timeout_seconds": 60,
+    "whisper_python": "",          # Python that has faster-whisper (set by the installer)
+    "whisper_model": "medium.en",  # smaller/faster: "small.en", "base.en"
+    "whisper_device": "auto",      # auto | cpu | cuda
 }
 
 
@@ -188,6 +191,8 @@ class Session:
         self.ffmpeg = None
         self.ws = None
         self.ws_connected = False
+        self.last_question = ""
+        self.last_question_at = 0
         (self.dir / "meta.json").write_text(json.dumps({
             "id": self.id, "name": self.name, "started": self.started}), encoding="utf-8")
 
@@ -198,6 +203,7 @@ class Session:
     def start_ffmpeg(self):
         args = [FFMPEG, "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts", "-i", "pipe:0",
+                "-map", "0:v", "-map", "0:a?",
                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
                 "-b:v", "800k", "-maxrate", "900k", "-bufsize", "1800k",
                 "-r", "24", "-g", "96", "-keyint_min", "96", "-sc_threshold", "0",
@@ -206,11 +212,19 @@ class Session:
                 "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
                 "-hls_playlist_type", "event",
                 "-hls_flags", "independent_segments+append_list",
-                "-hls_segment_filename", "seg_%06d.ts", "index.m3u8"]
+                "-hls_segment_filename", "seg_%06d.ts", "index.m3u8",
+                # second output: the audio as raw 16 kHz mono for live captions
+                "-map", "0:a?", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         self.ffmpeg = subprocess.Popen(args, cwd=str(self.dir), stdin=subprocess.PIPE,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        creationflags=flags)
+
+        def audio_out(p):
+            # Always read this, or ffmpeg would stall. Forward it to the caption engine if it's running.
+            for chunk in iter(lambda: p.stdout.read(6400), b""):
+                feed_transcriber(chunk)
+        threading.Thread(target=audio_out, args=(self.ffmpeg,), daemon=True).start()
 
         def pump(p):
             for line in iter(p.stderr.readline, b""):
@@ -246,11 +260,11 @@ def status_dict():
     s = current
     if not s:
         return {"state": "idle", "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok,
-                "p2p": SETTINGS["p2p"]}
+                "p2p": SETTINGS["p2p"], "captions": captions_ok}
     counted = (s.last_data if s.state == "grace" else now()) - s.started
     return {"state": s.state, "name": s.name, "session_id": s.id, "started": s.started,
             "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok,
-            "p2p": SETTINGS["p2p"]}
+            "p2p": SETTINGS["p2p"], "captions": captions_ok}
 
 
 def remove_dir(path: Path):
@@ -484,6 +498,107 @@ def synth_wav(text):
     return None
 
 
+# ---------------------------------------------------------------- live captions (Whisper on this PC)
+
+captions_ok = False
+transcriber = None
+MAIN_LOOP = None
+CAPTION_JUNK = re.compile(r"^(\[.*\]|\(.*\)|you\.?|thank you\.?|thanks for watching!?|bye\.?|\.+|okay\.?)$", re.I)
+
+
+def find_whisper_python():
+    cands = [CFG.get("whisper_python") or "", sys.executable]
+    for c in cands:
+        if not c or not Path(c).exists():
+            continue
+        r = subprocess.run([c, "-c", "import faster_whisper"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        if r.returncode == 0:
+            return c
+    return None
+
+
+def start_transcriber():
+    global transcriber, captions_ok
+    py = find_whisper_python()
+    if not py:
+        print("Live captions: faster-whisper not found - streamers' browsers will do captions instead.")
+        return
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    print(f"Live captions: loading Whisper {CFG['whisper_model']} (first time can take a minute)...")
+    try:
+        transcriber = subprocess.Popen([py, str(STAGE / "transcriber.py"), CFG["whisper_model"], CFG["whisper_device"]],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       creationflags=flags)
+    except OSError as e:
+        print("!! Live captions could not start:", e)
+        return
+    children.append(transcriber)
+
+    def errs(p):
+        for raw in iter(p.stderr.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            if line and "Warning" not in line and "%|" not in line:
+                print("[captions]", line)
+
+    def outs(p):
+        global captions_ok
+        for raw in iter(p.stdout.readline, b""):
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if msg.get("ready"):
+                captions_ok = True
+                print(f"Live captions: Whisper {msg.get('model')} ready ({msg.get('device')}).")
+            elif msg.get("text") and MAIN_LOOP:
+                asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"]), MAIN_LOOP)
+        captions_ok = False
+        print("!! Live captions stopped - streamers' browsers will take over.")
+        if MAIN_LOOP:
+            asyncio.run_coroutine_threadsafe(tell_streamer({"captions": False}), MAIN_LOOP)
+
+    threading.Thread(target=errs, args=(transcriber,), daemon=True).start()
+    threading.Thread(target=outs, args=(transcriber,), daemon=True).start()
+
+
+def feed_transcriber(chunk):
+    p = transcriber
+    if captions_ok and p and p.poll() is None:
+        try:
+            p.stdin.write(chunk)
+            p.stdin.flush()
+        except Exception:
+            pass
+
+
+def _words(t):
+    return set(re.findall(r"[a-z']+", t.lower()))
+
+
+async def tell_streamer(msg):
+    s = current
+    if s and s.ws is not None:
+        try:
+            await s.ws.send_json(msg)
+        except Exception:
+            pass
+
+
+async def on_server_caption(text):
+    s = current
+    text = text.strip()
+    if not s or not text or CAPTION_JUNK.match(text):
+        return
+    # Skip the interviewer's own voice being picked up (it's mixed into the stream).
+    if s.last_question and now() - s.last_question_at < 40:
+        w = _words(text)
+        if w and len(w & _words(s.last_question)) / len(w) > 0.6:
+            return
+    add_feed_event(s, "caption", text)
+    await tell_streamer({"caption": text})
+
+
 # ---------------------------------------------------------------- app
 
 from contextlib import asynccontextmanager
@@ -491,6 +606,8 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(_app):
+    global MAIN_LOOP
+    MAIN_LOOP = asyncio.get_running_loop()
     task = asyncio.create_task(grace_watcher())
 
     async def ai_watch():          # notice if Ollama starts/stops later
@@ -556,7 +673,7 @@ async def ingest(ws: WebSocket):
             s.ws = ws
             s.start_ffmpeg()
         await ws.send_json({"ok": True, "token": s.token, "session_id": s.id,
-                            "started": s.started, "target": TARGET_SECONDS})
+                            "started": s.started, "target": TARGET_SECONDS, "server_captions": captions_ok})
         broadcast({"id": 0, "t": now(), "type": "session", "text": json.dumps(status_dict())}, keep=False)
         print(f"== {s.name} is live ({s.id}).")
 
@@ -718,6 +835,14 @@ async def feed_post(request: Request):
     kind, text = str(data.get("type", "")), str(data.get("text", "")).strip()[:600]
     if kind not in FEED_TYPES or not text:
         return JSONResponse({"error": "bad event"}, status_code=400)
+    if kind == "question":
+        s.last_question, s.last_question_at = text, now()
+    add_feed_event(s, kind, text)
+    return {"ok": True}
+
+
+def add_feed_event(s, kind, text):
+    global feed_seq
     feed_seq += 1
     event = {"id": feed_seq, "t": now(), "type": kind, "text": text}
     broadcast(event)
@@ -726,7 +851,6 @@ async def feed_post(request: Request):
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except Exception as e:
         print("!! transcript write failed:", e)
-    return {"ok": True}
 
 
 @app.post("/ask")
@@ -940,6 +1064,7 @@ def main():
     print(f"Keep rule: {TARGET_SECONDS/3600:g} h   Reconnect grace: {GRACE_SECONDS}s   ffmpeg: {FFMPEG}")
     recover_unfinished()
     start_ollama_if_needed()
+    start_transcriber()
     if "--no-tunnel" not in sys.argv:
         start_tunnel()
     try:

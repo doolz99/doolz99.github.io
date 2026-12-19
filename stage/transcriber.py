@@ -1,0 +1,118 @@
+# transcriber.py - live captions for the LiveChallenge stage, using faster-whisper.
+# The stage starts this and pipes the live audio into it (16 kHz mono, 16-bit).
+# It cuts the audio into phrases at natural pauses and prints one JSON line per phrase:
+#   {"ready": true, "device": "cpu", "model": "medium.en"}     once the model has loaded
+#   {"text": "...", "secs": 4.2, "took": 1.9}                   for each phrase
+#
+#   python transcriber.py medium.en auto          (run by the stage)
+#   python transcriber.py --download medium.en    (used by the installer to fetch the model)
+
+import json, queue, sys, threading, time, types
+
+# Windows App Control blocks PyAV's DLL on some PCs. We feed raw audio, so PyAV is never needed.
+for _m in ("av", "av.audio", "av.audio.resampler", "av.container", "av.error"):
+    sys.modules.setdefault(_m, types.ModuleType(_m))
+
+import numpy as np
+from faster_whisper import WhisperModel
+
+RATE = 16000
+BLOCK = RATE // 10            # 0.1 s
+PAUSE_BLOCKS = 7              # 0.7 s of quiet ends a phrase
+MIN_SPEECH_BLOCKS = 3         # ignore blips shorter than 0.3 s
+MAX_BLOCKS = 150              # cut very long phrases at 15 s
+PREROLL_BLOCKS = 3            # keep 0.3 s before speech starts
+
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def load(name, device):
+    if device in ("auto", "cuda"):
+        try:
+            return WhisperModel(name, device="cuda", compute_type="float16"), "cuda"
+        except Exception as e:
+            if device == "cuda":
+                print(f"CUDA not usable ({e}); using CPU", file=sys.stderr)
+    return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
+
+
+def main():
+    if sys.argv[1:2] == ["--download"]:
+        name = sys.argv[2] if len(sys.argv) > 2 else "medium.en"
+        WhisperModel(name, device="cpu", compute_type="int8")
+        print(f"{name} downloaded.")
+        return
+
+    name = sys.argv[1] if len(sys.argv) > 1 else "medium.en"
+    device = sys.argv[2] if len(sys.argv) > 2 else "auto"
+    model, used = load(name, device)
+    # warm up
+    list(model.transcribe(np.zeros(RATE, dtype=np.float32), language="en", beam_size=1)[0])
+    say({"ready": True, "device": used, "model": name})
+
+    phrases = queue.Queue(maxsize=4)
+
+    def segmenter():
+        stdin = sys.stdin.buffer
+        noise = 0.01
+        pre, buf = [], []
+        in_speech, quiet, speech = False, 0, 0
+        pending = b""
+        while True:
+            data = stdin.read(BLOCK * 2)
+            if not data:
+                break
+            pending += data
+            while len(pending) >= BLOCK * 2:
+                raw, pending = pending[:BLOCK * 2], pending[BLOCK * 2:]
+                block = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(block * block)))
+                if not in_speech:
+                    noise = 0.95 * noise + 0.05 * min(rms, 0.05)       # slowly track background noise
+                loud = rms > max(0.012, noise * 3)
+                if not in_speech:
+                    pre = (pre + [block])[-PREROLL_BLOCKS:]
+                    if loud:
+                        in_speech, buf, quiet, speech = True, list(pre), 0, 1
+                        buf.append(block)
+                    continue
+                buf.append(block)
+                if loud:
+                    speech += 1
+                    quiet = 0
+                else:
+                    quiet += 1
+                if quiet >= PAUSE_BLOCKS or len(buf) >= MAX_BLOCKS:
+                    if speech >= MIN_SPEECH_BLOCKS:
+                        audio = np.concatenate(buf)
+                        if phrases.full():
+                            try:
+                                phrases.get_nowait()
+                                print("Captions are falling behind - try a smaller model (small.en) in stage-config.json",
+                                      file=sys.stderr)
+                            except queue.Empty:
+                                pass
+                        phrases.put(audio)
+                    in_speech, buf, pre, quiet, speech = False, [], [], 0, 0
+
+    threading.Thread(target=segmenter, daemon=True).start()
+
+    while True:
+        audio = phrases.get()
+        t0 = time.time()
+        try:
+            segs, _ = model.transcribe(audio, language="en", beam_size=2, vad_filter=False,
+                                       condition_on_previous_text=False, without_timestamps=True)
+            text = " ".join(s.text.strip() for s in segs).strip()
+        except Exception as e:
+            print("transcribe error:", e, file=sys.stderr)
+            continue
+        if text:
+            say({"text": text, "secs": round(len(audio) / RATE, 1), "took": round(time.time() - t0, 1)})
+
+
+if __name__ == "__main__":
+    main()

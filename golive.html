@@ -45,7 +45,7 @@ let SRC = null, TARGET = 24 * 3600;
 let name = "", token = null, sessionId = null, started = null;
 let live = false, ended = false, userStopping = false, onBreak = false, breakStart = 0;
 let ws = null, recorder = null, recStream = null, reconnectUntil = 0;
-let viewers = 0, stageAI = false;
+let viewers = 0, stageAI = false, stageCaptions = false;
 
 // ---------------------------------------------------------------- find the stage
 async function findStage() {
@@ -69,6 +69,7 @@ async function initSetup() {
     const st = await stageStatus();
     TARGET = st.target || TARGET;
     stageAI = !!st.ai;
+    stageCaptions = !!st.captions;
     if (st.state !== "idle") {
       $("stageInfo").innerHTML = `<b>${esc(st.name)}</b> is live right now (hour ${Math.floor(st.elapsed / 3600)}). Only one person at a time — <a href="live.html">watch</a>.`;
     } else {
@@ -168,6 +169,7 @@ const transcript = [];              // [{t, text}]
 let subText = "", subShownAt = 0;
 
 function startWhisper() {
+  if (whisper) return;
   whisper = new Worker("golive-whisper.js", { type: "module" });
   whisper.onmessage = e => {
     const m = e.data;
@@ -215,6 +217,14 @@ function newPart(prev, next) {
 }
 
 let wordsSinceQuestion = 0;
+// Captions made on the stage PC (Whisper medium). Already saved to the transcript there.
+function onServerCaption(text) {
+  if (!text || onBreak) return;
+  subText = text; subShownAt = performance.now();
+  transcript.push({ t: Date.now() / 1000, text });
+  wordsSinceQuestion += text.split(/\s+/).length;
+  if (FILLER.some(f => (" " + text.toLowerCase() + " ").includes(" " + f + " "))) silenceStart = Date.now() / 1000 - 10;
+}
 function onWindowText(text) {
   if (!text || HALLUCINATIONS.test(text.trim())) return;
   const add = newPart(lastWindowText, text);
@@ -444,6 +454,8 @@ function connect(resume) {
       const m = JSON.parse(ev.data);
       if (!settled) { settled = true; return resolve(m); }
       if (m.ended) onEnded(m);
+      if (m.caption) onServerCaption(m.caption);
+      if (m.captions === false && !whisper) { setState("Captions moved to this computer."); startWhisper(); }
     };
     ws.onerror = () => { if (!settled) { settled = true; resolve({ ok: false, error: "Can't reach the stage." }); } };
     ws.onclose = () => { if (!settled) { settled = true; resolve({ ok: false, error: "The stage closed the connection." }); } else onDrop(); };
@@ -456,6 +468,7 @@ async function goLive() {
   const r = await connect(null);
   if (!r.ok) { setState(r.error || "Couldn't go live."); $("goBtn").disabled = false; return; }
   token = r.token; sessionId = r.session_id; started = r.started; TARGET = r.target || TARGET;
+  if (!r.server_captions && !whisper) startWhisper();
   live = true; ended = false; lastHourMarked = 0; lastAsk = Date.now() / 1000 - MIN_ASK_GAP + 20;
   startRecorder();
   $("breakBtn").disabled = false; $("stopBtn").disabled = false;
@@ -542,7 +555,9 @@ $("startBtn").onclick = async () => {
   catch (e) { $("msg").textContent = "Camera/mic blocked: " + e.message; return; }
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
-  startDrawing(); startWhisper(); scheduleGhost();
+  startDrawing(); scheduleGhost();
+  if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
+  else startWhisper();
   if (!pickMime()) { setState("This browser can't stream. Use Chrome, Edge or Firefox on a computer."); return; }
   $("goBtn").disabled = false;
 };
