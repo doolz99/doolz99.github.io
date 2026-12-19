@@ -617,10 +617,8 @@ function drawPile(t, wash) {
     const img = e.img; if (!img.complete || !img.naturalWidth) return;
     const asp = Math.min(2, Math.max(0.5, img.naturalWidth / img.naturalHeight));
     const w = e.size * Math.sqrt(asp), h = e.size / Math.sqrt(asp);
-    const age = t - e.born, land = Math.min(1, age / 350), sc = 1 + (1 - land) * 0.25;
-    ctx.save();
-    ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot); ctx.scale(sc, sc);
-    ctx.globalAlpha = land;
+    ctx.save();                                                   // no animation: it's just there
+    ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot);
     ctx.shadowColor = "rgba(0,0,0,0.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
     ctx.fillStyle = "#fff"; ctx.fillRect(-w / 2 - 5, -h / 2 - 5, w + 10, h + 10);
     ctx.shadowColor = "transparent";
