@@ -6,7 +6,7 @@
 <title>LiveChallenge</title>
 </head>
 <body style="text-align:center">
-<p><a href="./">home</a> | <a href="golive.html">go live</a> | <a href="past.html">past runs</a> | <button id="reportBtn">report</button></p>
+<p><a href="./">home</a> | <a href="golive.html">go live</a> | <a href="past.html">past runs</a></p>
 <p>LiveChallenge: <span id="state">connecting...</span> <span id="who"></span> <span id="viewers"></span><span id="dot"></span></p>
 <div id="prog" hidden><div></div></div>
 <p id="overlay">connecting...</p>
@@ -114,17 +114,6 @@
     const total = p2pDown + httpDown, pct = total ? Math.round(p2pDown / total * 100) : 0, mb = b => (b / 1048576).toFixed(1);
     $("p2p").textContent = total && p2pOn ? `(peers: ${peers}, from peers: ${pct}%, shared: ${mb(p2pUp)} MB)` : "";
   }, 2000);
-
-  // ---------- report
-  $("reportBtn").onclick = async () => {
-    const reason = prompt("Report this stream to the site owner. What's wrong?");
-    if (!reason) return;
-    try {
-      const r = await fetch(src + "/report", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason, session_id: currentSession }) });
-      alert(r.ok ? "Thanks — reported." : "Couldn't send (try again in a minute).");
-    } catch (e) { alert("Couldn't send the report."); }
-  };
 
   // ---------- live transcript
   const tfmt = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

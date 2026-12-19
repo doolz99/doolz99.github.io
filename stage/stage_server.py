@@ -5,7 +5,7 @@
 #   - ffmpeg turns it into HLS video: live for viewers + the recording
 #   - 2-minute grace if a streamer drops; the 24h clock keeps running
 #   - when a run ends: kept forever if it lasted 24 hours, otherwise deleted
-#   - live transcript feed, viewer reports, admin kill switch / delete
+#   - live transcript feed, admin kill switch / delete
 #   - starts a free Cloudflare tunnel and (with a GitHub token) publishes the current
 #     address, finished transcripts and the past-streams list to doolz99.github.io
 #
@@ -73,7 +73,6 @@ def load_settings():
 
 
 SETTINGS = {"p2p": False, **load_settings()}   # viewer-to-viewer sharing: off until you switch it on
-REPORTS_FILE = DATA / "reports.jsonl"
 
 ADMIN_KEY_FILE = STAGE / "admin-key.txt"
 if not ADMIN_KEY_FILE.exists():
@@ -739,30 +738,6 @@ async def feed_events(request: Request):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-# ---------- reports
-
-last_report = {}
-
-
-@app.post("/report")
-async def report(request: Request):
-    ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
-    if now() - last_report.get(ip, 0) < 60:
-        return JSONResponse({"error": "Please wait a minute between reports."}, status_code=429)
-    last_report[ip] = now()
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    s = current
-    entry = {"t": iso(now()), "session_id": s.id if s else data.get("session_id"),
-             "streamer": s.name if s else None, "reason": str(data.get("reason", ""))[:500]}
-    with open(REPORTS_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    print(f"!! REPORT: {entry}")
-    return {"ok": True}
-
-
 # ---------- admin (needs the key in admin-key.txt)
 
 def is_admin(request: Request):
@@ -773,11 +748,8 @@ def is_admin(request: Request):
 async def admin_info(request: Request):
     if not is_admin(request):
         return JSONResponse({"error": "wrong key"}, status_code=403)
-    reports = []
-    if REPORTS_FILE.exists():
-        reports = [json.loads(l) for l in REPORTS_FILE.read_text(encoding="utf-8").splitlines()[-50:] if l.strip()]
     du = shutil.disk_usage(DATA)
-    return {"status": status_dict(), "reports": list(reversed(reports)), "past": load_past(),
+    return {"status": status_dict(), "past": load_past(),
             "free_gb": round(du.free / 1e9, 1), "github": bool(GITHUB_TOKEN)}
 
 

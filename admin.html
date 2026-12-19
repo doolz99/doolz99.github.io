@@ -36,9 +36,6 @@
                  : "<b>OFF</b> - all video comes from the stage (no IPs shared; about 15-20 viewers max)."}
         <br><button id="p2p">${st.p2p ? "Turn sharing off" : "Turn sharing on"}</button>
       
-      <h3>REPORTS (newest first)</h3>
-        ${d.reports.length ? d.reports.map(x => `<div ><span>${esc(x.reason)}</span>${esc(x.streamer || "")} ${esc(x.t)}</div>`).join("") : "None."}
-      
       <h3>PAST RUNS (public)</h3>
         ${d.past.length ? d.past.map(p => `<div ><span><a href="past.html?id=${encodeURIComponent(p.id)}">${esc(p.name)}</a> ${esc(p.started)} · ${(p.duration / 3600).toFixed(1)} h</span> <button data-del="${esc(p.id)}">Delete</button></div>`).join("") : "None yet."}
       
