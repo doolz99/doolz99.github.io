@@ -696,10 +696,35 @@ pic_lock = threading.Lock()
 pic_cache = {}
 
 
+backoff = {"until": 0.0, "secs": 0}      # a picture site said "too many requests": everyone waits
+
+
+class TooMany(Exception):
+    pass
+
+
 def http_get(url, timeout=20, limit=6_000_000):
-    req = urllib.request.Request(url, headers={"User-Agent": "LiveChallenge/1.0 (doolz99.github.io)"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(limit), r.headers.get("Content-Type", "")
+    host = urllib.parse.urlparse(url).netloc
+    wait = backoff["until"] - now()
+    if wait > 0 and ("wiki" in host or "openverse" in host):
+        raise TooMany(f"waiting {int(wait)}s more (picture sites asked us to slow down)")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "LiveChallenge/1.1 (https://doolz99.github.io/live.html; stream picture pile) python-urllib"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            backoff["secs"] = 0
+            return r.read(limit), r.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                after = int(e.headers.get("Retry-After") or 0)
+            except ValueError:
+                after = 0
+            backoff["secs"] = min(900, max(after, backoff["secs"] * 2 or 60))
+            backoff["until"] = now() + backoff["secs"]
+            print(f"!! {host} says too many requests - pausing picture lookups for {backoff['secs']}s")
+            raise TooMany(str(e))
+        raise
 
 
 BLOCKED_WORDS = re.compile(r"\b(nude|naked|nsfw|porn\w*|sex\w*|xxx|genital\w*|penis|vagina|breasts?|boobs?|"
@@ -735,6 +760,8 @@ def download_image(url):
         img, ctype = http_get(url)
         if len(img) > 2000 and ("image" in ctype or url.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp"))):
             return img
+    except TooMany:
+        raise
     except Exception:
         pass
     return None
@@ -744,8 +771,10 @@ def commons_picture(q):
     try:
         data, _ = http_get(COMMONS + "?" + urllib.parse.urlencode({
             "action": "query", "format": "json", "generator": "search", "gsrsearch": f"{q} filetype:bitmap",
-            "gsrnamespace": 6, "gsrlimit": 8, "prop": "imageinfo", "iiprop": "url|extmetadata|mime", "iiurlwidth": 900}))
+            "gsrnamespace": 6, "gsrlimit": 8, "prop": "imageinfo", "iiprop": "url|extmetadata|mime", "iiurlwidth": 960}))
         pages = sorted(json.loads(data).get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
+    except TooMany:
+        raise
     except Exception as e:
         print(f"!! Wikimedia Commons search failed ({q}): {e}")
         return None
@@ -769,6 +798,8 @@ def openverse_picture(q):
     try:
         data, _ = http_get(OPENVERSE + "?" + urllib.parse.urlencode({"q": q, "page_size": 8, "mature": "false"}))
         results = json.loads(data).get("results", [])
+    except TooMany:
+        raise
     except Exception as e:
         print(f"!! Openverse search failed ({q}): {e} - trying Wikimedia Commons")
         return None
@@ -878,6 +909,9 @@ try:
 except Exception:
     LIB = {}
 lib_dirty = [0.0]
+if LIB.get("_v") != 2:                # forget "nothing found" results saved while Wikimedia was refusing downloads
+    LIB = {k: v for k, v in LIB.items() if isinstance(v, dict) and v.get("pics")}
+    LIB["_v"] = 2
 
 
 def lib_save(force=False):
@@ -922,8 +956,10 @@ def load_words():
             word = word.strip().lower()
             if not word or BLOCKED_WORDS.search(word):
                 continue
+            if word in words:                          # 'keys' when 'key' is already listed: same picture
+                continue
             for form in plural_forms(word):
-                words[form] = (word, search.strip() or word)
+                words.setdefault(form, (word, search.strip() or word))
     return words
 
 
@@ -1009,7 +1045,7 @@ def thumb_info(filename, site=WIKI_API):
     """Credit and a 640px copy of a Wikipedia/Commons file."""
     data, _ = http_get(site + "?" + urllib.parse.urlencode({
         "action": "query", "format": "json", "titles": "File:" + filename, "prop": "imageinfo",
-        "iiprop": "url|extmetadata|mime", "iiurlwidth": 640}))
+        "iiprop": "url|extmetadata|mime", "iiurlwidth": 500}))
     page = next(iter(json.loads(data).get("query", {}).get("pages", {}).values()), {})
     ii = (page.get("imageinfo") or [{}])[0]
     meta = ii.get("extmetadata") or {}
@@ -1074,6 +1110,8 @@ def find_place(name):
         try:
             data, _ = http_get(NOMINATIM + "?" + urllib.parse.urlencode(q))
             results = json.loads(data)
+        except TooMany:
+            raise
         except Exception as e:
             print(f"!! place search failed ({name}): {e}")
             return None
@@ -1096,8 +1134,10 @@ def commons_nearby(lat, lon, n=3):
         data, _ = http_get(COMMONS + "?" + urllib.parse.urlencode({
             "action": "query", "format": "json", "generator": "geosearch", "ggscoord": f"{lat}|{lon}",
             "ggsradius": 1500, "ggsnamespace": 6, "ggslimit": 20, "prop": "imageinfo",
-            "iiprop": "url|extmetadata|mime", "iiurlwidth": 640}))
+            "iiprop": "url|extmetadata|mime", "iiurlwidth": 500}))
         pages = list(json.loads(data).get("query", {}).get("pages", {}).values())
+    except TooMany:
+        raise
     except Exception:
         return []
     out = []
@@ -1194,6 +1234,8 @@ def lib_lookup(kind, label, search):
                 else:
                     p = wiki_picture(search, label)
                     pics = [p] if p else []
+        except TooMany:
+            return None
         except Exception as e:
             print(f"!! picture lookup failed ({label}): {e}")
             return None                              # don't remember a failure caused by the internet
@@ -1262,8 +1304,10 @@ async def library_filler():
             continue
         while current is not None:                     # live: leave the internet to the run
             await asyncio.sleep(30)
+        while backoff["until"] > now():
+            await asyncio.sleep(5)
         await run_in_threadpool(lib_lookup, "thing", word, search)
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(3.0)                       # slow and steady: about 20 words a minute
         ready = sum(1 for w, _ in todo if f"thing:{w}" in LIB)
         if ready - reported >= 200:
             reported = ready
