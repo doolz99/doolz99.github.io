@@ -495,7 +495,7 @@ function scheduleGhost() {
 let silenceStart = null, alarmPlayed = false, pauseStart = null, lastTick = 0, lastHourMarked = 0;
 const TOP = 44, CAM_W = 800, MID_B = 596;                       // camera: x 0-800, y 44-596
 const DOC = { x: 800, w: 480 }, PAGE = { x: 838, y: 58, w: 404, h: 500, m: 30 };
-const STRIP_X = 118, STRIP_W = W - STRIP_X - 12;
+const STRIP_X = 12, STRIP_W = W - STRIP_X - 128;                 // stopwatch on the right
 const F = px => `${px}px "Times New Roman", Times, serif`;
 const FI = px => `italic ${px}px "Times New Roman", Times, serif`;
 
@@ -775,47 +775,72 @@ function sample(speaking) {
   sliceN[i]++; if (speaking) sliceSpeak[i]++; if (onBreak) sliceBreak[i] = 1;
 }
 const sliceVal = i => sliceN[i] ? sliceSpeak[i] / sliceN[i] : 0;
-function drawStrips(silentFor) {
+function drawStopwatch(cx, cy, r, secs) {         // the 60-second silence clock: a hand sweeps, the face fills red
+  const over = secs >= SILENCE_LIMIT, a = Math.min(1, secs / SILENCE_LIMIT);
+  ctx.save();
+  ctx.fillStyle = "#000"; ctx.fillRect(cx - 5, cy - r - 11, 10, 7); ctx.fillRect(cx - 9, cy - r - 14, 18, 4);   // crown
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(Math.PI / 4); ctx.fillRect(-3, -r - 6, 6, 6); ctx.restore();       // side button
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
+  if (secs > 0) {
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r - 3, -Math.PI / 2, -Math.PI / 2 + a * Math.PI * 2);
+    ctx.closePath(); ctx.fillStyle = over ? (Math.floor(performance.now() / 400) % 2 ? "#c00" : "#800") : `rgba(${Math.round(80 + a * 150)},0,0,${0.15 + a * 0.55})`;
+    ctx.fill();
+  }
+  ctx.lineWidth = 2.5; ctx.strokeStyle = "#000"; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+  for (let k = 0; k < 60; k++) {                    // second marks, longer every 5
+    const ang = k / 60 * Math.PI * 2 - Math.PI / 2, l = k % 5 ? 4 : 8;
+    ctx.lineWidth = k % 5 ? 1 : 2; ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(ang) * (r - 2), cy + Math.sin(ang) * (r - 2));
+    ctx.lineTo(cx + Math.cos(ang) * (r - 2 - l), cy + Math.sin(ang) * (r - 2 - l)); ctx.stroke();
+  }
+  const ha = (Math.min(secs, SILENCE_LIMIT) / 60) * Math.PI * 2 - Math.PI / 2;     // the hand
+  ctx.lineWidth = 2; ctx.strokeStyle = secs > 0 ? "#000" : "#999";
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ha) * (r - 8), cy + Math.sin(ha) * (r - 8)); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI * 2); ctx.fillStyle = "#000"; ctx.fill();
+  ctx.font = F(15); ctx.textAlign = "center"; ctx.fillStyle = over ? "#fff" : "#000";
+  ctx.fillText(secs > 0 ? String(Math.floor(Math.min(secs, 99))) : "", cx, cy + r * 0.55);
+  ctx.restore();
+}
+function drawStrips(silentFor, elapsed) {
   const y0 = MID_B, nowI = started ? Math.floor((Date.now() / 1000 - started) / SLICE) : -1;
   ctx.fillStyle = "#fff"; ctx.fillRect(0, y0, W, H - y0);
   ctx.strokeStyle = "#000"; ctx.beginPath(); ctx.moveTo(0, y0 + 0.5); ctx.lineTo(W, y0 + 0.5); ctx.stroke();
-  ctx.font = F(14); ctx.fillStyle = "#000";
-  ctx.fillText("last 10 min", 12, y0 + 34); ctx.fillText("24 hours", 12, y0 + 92);
+  ctx.font = F(11); ctx.fillStyle = "#555";
+  ctx.fillText("last 10 min", STRIP_X, y0 + 12); ctx.fillText("24 hours", STRIP_X, y0 + 66);
+  drawStopwatch(W - 64, y0 + 66, 40, elapsed || 0);
   // strip 1: last 10 minutes, scrolling; the current silence grows at the right edge
   const n1 = 300, bw = STRIP_W / n1, base1 = y0 + 50;
   for (let k = 0; k < n1; k++) {
     const i = nowI - (n1 - 1 - k); if (i < 0) continue;
     const x = STRIP_X + k * bw;
-    if (sliceBreak[i]) { ctx.fillStyle = "#ccc"; ctx.fillRect(x, base1 - 40, bw, 40); continue; }
-    const v = sliceVal(i); ctx.fillStyle = "#000"; ctx.fillRect(x, base1 - Math.max(1, v * 40), Math.max(1, bw - 0.6), Math.max(1, v * 40));
+    if (sliceBreak[i]) { ctx.fillStyle = "#ccc"; ctx.fillRect(x, base1 - 34, bw, 34); continue; }
+    const v = sliceVal(i); ctx.fillStyle = "#000"; ctx.fillRect(x, base1 - Math.max(1, v * 34), Math.max(1, bw - 0.6), Math.max(1, v * 34));
   }
   if (silentFor > 2 && nowI >= 0) {
     const span = Math.min(n1, Math.ceil(silentFor / SLICE)), x = STRIP_X + (n1 - span) * bw;
     const a = Math.min(1, silentFor / SILENCE_LIMIT);
     ctx.fillStyle = silentFor >= SILENCE_LIMIT ? "rgba(190,0,0,0.85)" : `rgba(0,0,0,${0.12 + a * 0.6})`;
-    ctx.fillRect(x, base1 + 2, span * bw, 8);
-    ctx.font = F(14); ctx.fillStyle = silentFor >= SILENCE_LIMIT ? "#b00" : "#000"; ctx.textAlign = "right";
-    ctx.fillText(`silent ${Math.floor(silentFor)}s`, STRIP_X + STRIP_W, y0 + 16); ctx.textAlign = "left";
+    ctx.fillRect(x, base1 + 2, span * bw, 6);
   }
   // strip 2: the whole run, filling left to right (2-minute slices)
-  const per = 60, n2 = Math.ceil(TARGET / SLICE / per), bw2 = STRIP_W / n2, base2 = y0 + 108;
+  const per = 60, n2 = Math.ceil(TARGET / SLICE / per), bw2 = STRIP_W / n2, base2 = y0 + 104;
   for (let k = 0; k <= Math.min(n2 - 1, Math.floor(nowI / per)); k++) {
     let sp = 0, nn = 0, br = 0;
     for (let i = k * per; i < (k + 1) * per && i <= nowI; i++) { if (sliceN[i]) { sp += sliceVal(i); nn++; } br |= sliceBreak[i]; }
     const v = nn ? sp / nn : 0, x = STRIP_X + k * bw2;
-    ctx.fillStyle = br ? "#bbb" : "#000"; ctx.fillRect(x, base2 - Math.max(1, v * 34), Math.max(1, bw2), Math.max(1, v * 34));
+    ctx.fillStyle = br ? "#bbb" : "#000"; ctx.fillRect(x, base2 - Math.max(1, v * 28), Math.max(1, bw2), Math.max(1, v * 28));
   }
   ctx.fillStyle = "#000";
   for (const qt of questionTimes) ctx.fillRect(STRIP_X + (qt / TARGET) * STRIP_W, base2 + 3, 1, 4);
   let lastLabelX = -1e9;                                          // topics: a tick and a short name above the bars
   for (const tp of topicTimes) {
     const x = STRIP_X + (tp.t / TARGET) * STRIP_W;
-    ctx.fillStyle = "#000"; ctx.fillRect(x, base2 - 44, 1, 46);
-    if (x - lastLabelX > 70) { ctx.font = F(10); ctx.fillText(tp.name.slice(0, 12), x + 2, base2 - 36); lastLabelX = x; }
+    ctx.fillStyle = "#000"; ctx.fillRect(x, base2 - 32, 1, 34);
+    if (x - lastLabelX > 70) { ctx.font = F(10); ctx.fillText(tp.name.slice(0, 12), x + 2, base2 - 26); lastLabelX = x; }
   }
   ctx.font = F(10); ctx.fillStyle = "#555";
-  for (let h = 0; h <= 24; h += 6) { const x = STRIP_X + (h / 24) * STRIP_W; ctx.fillRect(x, base2 + 1, 1, 3); ctx.fillText(`${h}h`, Math.min(x + 2, W - 24), base2 + 12); }
-  if (nowI >= 0) { const x = STRIP_X + Math.min(1, nowI * SLICE / TARGET) * STRIP_W; ctx.fillStyle = "#b00"; ctx.fillRect(x, base2 - 38, 2, 44); }
+  for (let h = 0; h <= 24; h += 6) { const x = STRIP_X + (h / 24) * STRIP_W; ctx.fillRect(x, base2 + 1, 1, 3); ctx.fillText(`${h}h`, Math.min(x + 2, STRIP_X + STRIP_W - 16), base2 + 12); }
+  if (nowI >= 0) { const x = STRIP_X + Math.min(1, nowI * SLICE / TARGET) * STRIP_W; ctx.fillStyle = "#b00"; ctx.fillRect(x, base2 - 30, 2, 36); }
 }
 
 function frame() {
@@ -921,7 +946,7 @@ function frame() {
                onBreak ? "break" : speaking ? "speaking" : `silence ${elapsed.toFixed(1)}s`, live ? `${name} · ${viewers} watching` : name].join("   |   ");
   ctx.font = F(19); ctx.fillStyle = "#000"; ctx.textAlign = "center"; ctx.fillText(top, W / 2, 28); ctx.textAlign = "left";
 
-  drawStrips(silentFor);
+  drawStrips(silentFor, elapsed);
 
   // sounds + markers
   updateSchool(onBreak || !started ? 0 : elapsed);
@@ -1105,7 +1130,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v, updateSchool, school };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, maskCv, seg: v => segOn = v, updateSchool, school, drawStrips };
 initSetup();
 })();
 </script>
