@@ -180,6 +180,12 @@ if (-not $WPy -and (Get-Command winget -ErrorAction SilentlyContinue)) {
 }
 if ($WPy) {
     Ok "faster-whisper: $WPy"
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        Note "NVIDIA graphics card found - adding its libraries so captions run on it (about 1 GB)..."
+        $ErrorActionPreference = "Continue"
+        & $WPy -m pip install --quiet --disable-pip-version-check --no-warn-script-location nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*" 2>&1 | Out-Null
+        $ErrorActionPreference = "Stop"
+    }
     Note "Downloading the Whisper medium model (about 1.5 GB, only the first time)..."
     $ErrorActionPreference = "Continue"
     & $WPy "$Dir\transcriber.py" --download medium.en

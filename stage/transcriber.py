@@ -13,6 +13,23 @@ import json, queue, sys, threading, time, types
 for _m in ("av", "av.audio", "av.audio.resampler", "av.container", "av.error"):
     sys.modules.setdefault(_m, types.ModuleType(_m))
 
+import os
+
+# On Windows, NVIDIA's CUDA libraries can come from pip (nvidia-cublas-cu12, nvidia-cudnn-cu12).
+# Tell Windows where their DLLs are so Whisper can use the graphics card.
+if sys.platform == "win32":
+    try:
+        import site
+        roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+        for root in roots:
+            for sub in ("cublas", "cudnn", "cuda_runtime", "cuda_nvrtc"):
+                d = os.path.join(root, "nvidia", sub, "bin")
+                if os.path.isdir(d):
+                    os.add_dll_directory(d)
+                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
 import numpy as np
 from faster_whisper import WhisperModel
 
@@ -29,14 +46,23 @@ def say(obj):
     sys.stdout.flush()
 
 
+def warm(model):
+    list(model.transcribe(np.zeros(RATE, dtype=np.float32), language="en", beam_size=1)[0])
+
+
 def load(name, device):
+    # Try the graphics card first. Missing NVIDIA libraries only show up on first use,
+    # so test it with a warm-up and fall back to the processor if it fails.
     if device in ("auto", "cuda"):
         try:
-            return WhisperModel(name, device="cuda", compute_type="float16"), "cuda"
+            m = WhisperModel(name, device="cuda", compute_type="float16")
+            warm(m)
+            return m, "graphics card"
         except Exception as e:
-            if device == "cuda":
-                print(f"CUDA not usable ({e}); using CPU", file=sys.stderr)
-    return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
+            print(f"Graphics card not usable for captions ({str(e)[:120]}) - using the processor.", file=sys.stderr)
+    m = WhisperModel(name, device="cpu", compute_type="int8")
+    warm(m)
+    return m, "processor"
 
 
 def main():
@@ -49,8 +75,6 @@ def main():
     name = sys.argv[1] if len(sys.argv) > 1 else "medium.en"
     device = sys.argv[2] if len(sys.argv) > 2 else "auto"
     model, used = load(name, device)
-    # warm up
-    list(model.transcribe(np.zeros(RATE, dtype=np.float32), language="en", beam_size=1)[0])
     say({"ready": True, "device": used, "model": name})
 
     phrases = queue.Queue(maxsize=4)
