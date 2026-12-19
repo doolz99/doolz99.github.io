@@ -1,0 +1,5 @@
+sessions/
+__pycache__/
+mediamtx.exe
+cloudflared.exe
+*.log

@@ -1,0 +1,23 @@
+# MediaMTX config for the silence-timer live stream.
+# OBS sends to rtmp://127.0.0.1/mindstream ; whisper_server.py relays it to viewers.
+# Everything listens on 127.0.0.1 only - nothing here is reachable from the internet directly.
+
+logLevel: info
+
+rtsp: false
+webrtc: false
+srt: false
+
+rtmp: true
+rtmpAddress: 127.0.0.1:1935
+
+hls: true
+hlsAddress: 127.0.0.1:8888
+hlsAlwaysRemux: true
+# Plain segments (not low-latency): works best with viewers sharing pieces with each other.
+hlsVariant: mpegts
+hlsSegmentDuration: 2s
+hlsSegmentCount: 10
+
+paths:
+  mindstream: {}

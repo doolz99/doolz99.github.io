@@ -8,14 +8,21 @@
   #wrap { position: relative; width: 100vw; height: 100vh; }
   video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
   #fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(180,0,0,0.45); pointer-events: none; }
-  #timer { position: absolute; top: 20px; left: 20px; font-size: 42px; font-weight: bold; text-shadow: 0 0 8px #000; }
-  #total { position: absolute; top: 70px; left: 20px; font-size: 22px; color: #ccc; text-shadow: 0 0 6px #000; }
-  #status { position: absolute; top: 105px; left: 20px; font-size: 24px; color: #0ff; }
-  #subs { position: absolute; bottom: 20px; left: 0; right: 0; text-align: center; font-size: 22px; background: rgba(0,0,0,0.6); padding: 8px; }
-  #question { position: absolute; top: 40%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,0.85); padding: 20px 30px; font-size: 28px; max-width: 80%; text-align: center; display: none; border-radius: 8px; }
+  #timer { position: absolute; top: 20px; left: 20px; font-size: 42px; font-weight: bold; text-shadow: 0 0 8px #000; z-index: 5; }
+  #total { position: absolute; top: 70px; left: 20px; font-size: 22px; color: #ccc; text-shadow: 0 0 6px #000; z-index: 5; }
+  #status { position: absolute; top: 105px; left: 20px; font-size: 24px; color: #0ff; z-index: 5; }
+  #subs { position: absolute; bottom: 20px; left: 0; right: 0; text-align: center; font-size: 36px; line-height: 1.25; background: rgba(0,0,0,0.6); padding: 12px 24px; opacity: 0; transition: opacity 0.6s ease; min-height: 1.2em; z-index: 6; }
+  #subs.visible { opacity: 1; }
+  #question { position: absolute; top: 40%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,0.85); padding: 24px 34px; font-size: 40px; line-height: 1.25; max-width: 80%; text-align: center; display: none; border-radius: 8px; z-index: 7; }
+  #ghosts { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
+  .ghost { position: absolute; color: #fff; font-size: 28px; line-height: 1.2; text-shadow: 0 0 10px #000; opacity: 0; transition: opacity 2.5s ease; max-width: 42vw; white-space: pre-wrap; }
+  .ghost.show { opacity: 0.24; }
   #controls { position: absolute; top: 20px; right: 20px; z-index: 10; }
   button { background: #333; color: #fff; border: none; padding: 8px 14px; margin-left: 6px; cursor: pointer; border-radius: 4px; }
   button:hover { background: #555; }
+  #liveBtn.on { background: #8a1010; }
+  #hint { color: #aaa; font-size: 12px; text-align: right; margin-top: 6px; text-shadow: 0 0 4px #000; }
+  #controls.hidden { display: none; }
   canvas { display: none; }
 </style>
 </head>
@@ -26,12 +33,15 @@
   <div id="timer">Silence: 0.0s</div>
   <div id="total">Total: 00:00:00</div>
   <div id="status">SPEAKING</div>
+  <div id="ghosts"></div>
   <div id="subs"></div>
   <div id="question"></div>
   <div id="controls">
     <button id="recBtn">Record</button>
     <button id="resetBtn">Reset Timer</button>
     <button id="askBtn">Ask</button>
+    <button id="liveBtn" title="Copy the public viewer link">Live: off</button>
+    <div id="hint">press H to hide these buttons</div>
   </div>
 </div>
 <canvas id="recCanvas" width="640" height="480"></canvas>
@@ -42,22 +52,38 @@ const QUIET_BEFORE_START = 5;
 const AUDIO_THRESHOLD = 0.015;
 const FILLER = ["um","uh","er","ah","like","basically","literally","actually","you know","sort of","kind of","i mean"];
 const SWEARS = ["fuck","fucking","shit","bitch","asshole","cunt","dick","pussy"];
+const WHISPER_URL = "http://127.0.0.1:8787/transcribe";
+const WHISPER_WINDOW_SEC = 30;
+const WHISPER_LIVE_WINDOW_SEC = 6;
+const WHISPER_LIVE_POLL_MS = 2800;
+const MIN_ASK_GAP_SEC = 75;
+const FEED_URL = "http://127.0.0.1:8787/feed";
+const LIVE_INFO_URL = "http://127.0.0.1:8787/live-info";
 
 let silenceStart = null;
 let isSpeaking = false;
 let alarmPlayed = false;
 let mediaRecorder = null;
 let chunks = [];
-let recognition = null;
 let lastTranscript = "";
 let fullTranscript = [];
 let lastQuestion = 0;
+let lastQuestionText = "";
 let recordingStart = null;
 let audioLevel = 0;
 let analyser = null;
-let wasSpeaking = false;
 let pauseStart = null;
-let nextQuestionAfter = 0;
+let pcmChunks = [];
+let pcmSampleRate = 48000;
+let askBusy = false;
+let lastWhisperedText = "";
+let liveTranscribing = false;
+let liveTranscriptTimer = null;
+let subHideTimer = null;
+let ghostTimer = null;
+let recentGhosts = [];
+let sessionStart = Date.now() / 1000;
+let lastHourMarked = 0;
 
 const vid = document.getElementById("vid");
 const fill = document.getElementById("fill");
@@ -66,6 +92,7 @@ const totalEl = document.getElementById("total");
 const statusEl = document.getElementById("status");
 const subsEl = document.getElementById("subs");
 const questionEl = document.getElementById("question");
+const ghostsEl = document.getElementById("ghosts");
 const canvas = document.getElementById("recCanvas");
 const ctx = canvas.getContext("2d");
 
@@ -73,38 +100,131 @@ function formatTime(secs) {
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
   const s = Math.floor(secs % 60);
-  return `${h.toString().padStart(2,"0")}:${m.toString().padStart(2,"0")}:${s.toString().padStart(2,"0")}`;
+  return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
 }
-
 function censor(text) {
-  return text.split(/\s+/).map(w => {
-    const clean = w.toLowerCase().replace(/[^a-z]/g,"");
+  return String(text || "").split(/\s+/).map(w => {
+    const clean = w.toLowerCase().replace(/[^a-z]/g, "");
     return SWEARS.includes(clean) ? "*".repeat(w.length) : w;
   }).join(" ");
 }
-
+// One shared audio context for sounds (creating one per tick leaks over long sessions).
+let sfxCtx = null;
+function sfx() {
+  if (!sfxCtx) sfxCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (sfxCtx.state === "suspended") sfxCtx.resume();
+  return sfxCtx;
+}
 function playTick() {
-  const actx = new (window.AudioContext || window.webkitAudioContext)();
-  const o = actx.createOscillator();
-  const g = actx.createGain();
-  o.frequency.value = 880;
-  g.gain.value = 0.15;
-  o.connect(g); g.connect(actx.destination);
-  o.start(); o.stop(actx.currentTime + 0.04);
+  const a = sfx();
+  const o = a.createOscillator(), g = a.createGain();
+  o.frequency.value = 880; g.gain.value = 0.15;
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + 0.04);
+}
+// Send an event to the live text feed (viewers + saved transcript). Silent if server is off.
+function pushFeed(type, text) {
+  if (!text) return;
+  fetch(FEED_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type, text: censor(text) }),
+    keepalive: true
+  }).catch(() => {});
+}
+// Work out which words in a new Whisper window are actually new (windows overlap).
+const normWords = s => String(s || "").toLowerCase().replace(/[^a-z0-9' ]/g, " ").split(/\s+/).filter(Boolean);
+function newPart(prevText, nextText) {
+  const prev = normWords(prevText), next = normWords(nextText);
+  const raw = String(nextText || "").trim().split(/\s+/);
+  if (!next.length) return "";
+  if (!prev.length) return nextText.trim();
+  // Longest run where the end of the previous window matches the start of the new one.
+  for (let k = Math.min(prev.length, next.length); k >= 2; k--) {
+    let match = true;
+    for (let i = 0; i < k; i++) if (prev[prev.length - k + i] !== next[i]) { match = false; break; }
+    if (match) return raw.length === next.length ? raw.slice(k).join(" ") : next.slice(k).join(" ");
+  }
+  // New window entirely inside the old one: nothing new.
+  if (` ${prev.join(" ")} `.includes(` ${next.join(" ")} `)) return "";
+  return nextText.trim();
+}
+function playAlarm() {
+  const a = sfx();
+  [1200, 900, 700, 500, 350, 200].forEach((f, i) => {
+    const o = a.createOscillator(), g = a.createGain();
+    o.frequency.value = f; g.gain.value = 0.4;
+    o.connect(g); g.connect(a.destination);
+    o.start(a.currentTime + i * 0.35); o.stop(a.currentTime + i * 0.35 + 0.3);
+  });
 }
 
-function playAlarm() {
-  const actx = new (window.AudioContext || window.webkitAudioContext)();
-  const freqs = [1200,900,700,500,350,200];
-  freqs.forEach((f,i) => {
-    const o = actx.createOscillator();
-    const g = actx.createGain();
-    o.frequency.value = f;
-    g.gain.value = 0.4;
-    o.connect(g); g.connect(actx.destination);
-    o.start(actx.currentTime + i*0.35);
-    o.stop(actx.currentTime + i*0.35 + 0.3);
-  });
+function showSubs(text, holdMs = 4200) {
+  clearTimeout(subHideTimer);
+  if (!text) { subsEl.classList.remove("visible"); return; }
+  const next = censor(text);
+  if (subsEl.textContent === next && subsEl.classList.contains("visible")) {
+    subHideTimer = setTimeout(() => subsEl.classList.remove("visible"), holdMs);
+    return;
+  }
+  subsEl.classList.remove("visible");
+  setTimeout(() => { subsEl.textContent = next; subsEl.classList.add("visible"); }, 180);
+  subHideTimer = setTimeout(() => subsEl.classList.remove("visible"), holdMs);
+}
+
+function spawnGhost(text) {
+  if (!text || !ghostsEl) return;
+  const clean = censor(text).trim().replace(/\s+/g, " ");
+  if (clean.length < 12) return;
+  const el = document.createElement("div");
+  el.className = "ghost";
+  el.textContent = clean.length > 120 ? clean.slice(0, 117) + "..." : clean;
+  const zones = [
+    { x: [4, 28], y: [18, 38] },
+    { x: [52, 72], y: [12, 32] },
+    { x: [6, 30], y: [58, 74] },
+    { x: [56, 74], y: [52, 72] },
+    { x: [30, 52], y: [14, 26] }
+  ];
+  const z = zones[Math.floor(Math.random() * zones.length)];
+  el.style.left = (z.x[0] + Math.random() * (z.x[1] - z.x[0])) + "%";
+  el.style.top = (z.y[0] + Math.random() * (z.y[1] - z.y[0])) + "%";
+  el.style.fontSize = (22 + Math.random() * 18) + "px";
+  ghostsEl.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  const life = 8000 + Math.random() * 7000;
+  setTimeout(() => { el.classList.remove("show"); }, life);
+  setTimeout(() => { el.remove(); }, life + 2600);
+}
+
+function scheduleGhost() {
+  clearTimeout(ghostTimer);
+  const delay = 12000 + Math.random() * 22000;
+  ghostTimer = setTimeout(() => {
+    try {
+      if (fullTranscript.length >= 3 && ghostsEl.childElementCount < 3) {
+        const maxIndex = Math.max(0, fullTranscript.length - 4);
+        const candidates = [];
+        for (let i = 0; i < maxIndex; i++) {
+          const t = (fullTranscript[i] || "").trim();
+          if (t.length >= 12 && !/^(test|testing|yeah|ok|okay|um+|uh+|ah+)[\s.!?]*$/i.test(t) && !recentGhosts.includes(t)) {
+            candidates.push(t);
+          }
+        }
+        const pool = candidates.length ? candidates : fullTranscript.slice(0, maxIndex).filter(t => (t || "").trim().length >= 12);
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        if (pick) {
+          spawnGhost(pick);
+          pushFeed("ghost", pick);
+          recentGhosts.push(pick);
+          if (recentGhosts.length > 10) recentGhosts.shift();
+        }
+      }
+    } catch (e) {
+      console.warn("Ghost line error:", e);
+    }
+    scheduleGhost();
+  }, delay);
 }
 
 function speakInterrogator(text) {
@@ -114,7 +234,7 @@ function speakInterrogator(text) {
   u.pitch = 0.4;
   u.volume = 1;
   const voices = speechSynthesis.getVoices();
-  const lowVoice = voices.find(v => /david|mark|guy|daniel|male/i.test(v.name)) 
+  const lowVoice = voices.find(v => /david|mark|guy|daniel|male/i.test(v.name))
     || voices.find(v => v.lang.startsWith("en") && !/female|zira|susan/i.test(v.name))
     || voices[0];
   if (lowVoice) u.voice = lowVoice;
@@ -146,15 +266,110 @@ function drawFrame() {
   ctx.fillStyle = "#0ff";
   ctx.fillText(statusEl.textContent, 16, 86);
 
-  if (subsEl.textContent) {
+  if (subsEl.textContent && subsEl.classList.contains("visible")) {
     ctx.fillStyle = "rgba(0,0,0,0.6)";
-    ctx.fillRect(0, canvas.height - 36, canvas.width, 36);
-    ctx.font = "16px system-ui";
+    ctx.fillRect(0, canvas.height - 44, canvas.width, 44);
+    ctx.font = "20px system-ui";
     ctx.fillStyle = "#fff";
     ctx.textAlign = "center";
-    ctx.fillText(subsEl.textContent.slice(0, 60), canvas.width / 2, canvas.height - 14);
+    ctx.fillText(subsEl.textContent.slice(0, 80), canvas.width / 2, canvas.height - 16);
     ctx.textAlign = "left";
   }
+
+  if (questionEl.style.display === "block" && questionEl.textContent) {
+    const q = questionEl.textContent.slice(0, 140);
+    ctx.font = "24px system-ui";
+    const textW = Math.min(canvas.width - 80, ctx.measureText(q).width + 60);
+    const boxW = Math.max(280, textW);
+    const boxH = 70;
+    const bx = (canvas.width - boxW) / 2;
+    const by = canvas.height * 0.38;
+    ctx.fillStyle = "rgba(0,0,0,0.82)";
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = "rgba(140,170,200,0.35)";
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.fillText(q, canvas.width / 2, by + 42);
+    ctx.textAlign = "left";
+  }
+}
+
+function encodeWav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => { for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+async function transcribeWithWhisper(windowSec = WHISPER_WINDOW_SEC) {
+  if (!pcmChunks.length) return "";
+  const samplesPerChunk = pcmChunks[0].length;
+  const chunksNeeded = Math.ceil((pcmSampleRate * windowSec) / samplesPerChunk);
+  const recent = pcmChunks.slice(-chunksNeeded);
+  const totalLen = recent.reduce((sum, c) => sum + c.length, 0);
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (const c of recent) { merged.set(c, offset); offset += c.length; }
+  const wav = encodeWav(merged, pcmSampleRate);
+  const form = new FormData();
+  form.append("file", wav, "recent.wav");
+  const r = await fetch(WHISPER_URL, { method: "POST", body: form });
+  if (!r.ok) throw new Error("Whisper HTTP " + r.status);
+  const data = await r.json();
+  if (data.error) throw new Error(data.error);
+  return (data.text || "").trim();
+}
+
+function startLiveWhisper() {
+  const tick = async () => {
+    if (liveTranscribing || askBusy) return;
+    if (!pcmChunks.length) return;
+    liveTranscribing = true;
+    try {
+      const text = await transcribeWithWhisper(WHISPER_LIVE_WINDOW_SEC);
+      if (text && text !== lastWhisperedText) {
+        const addition = newPart(lastWhisperedText, text);
+        if (addition && addition.length > 1) {
+          fullTranscript.push(addition);
+          lastTranscript = addition;
+          pushFeed("caption", addition);
+          const low = addition.toLowerCase();
+          if (FILLER.some(f => low.includes(f))) {
+            silenceStart = Date.now() / 1000 - 10;
+          }
+        }
+        lastWhisperedText = text;
+        showSubs(text, WHISPER_LIVE_POLL_MS + 2200);
+      } else if (!text) {
+        showSubs("", 0);
+      }
+    } catch (e) {
+      console.warn("Live Whisper unavailable:", e);
+    } finally {
+      liveTranscribing = false;
+    }
+  };
+  liveTranscriptTimer = setInterval(tick, WHISPER_LIVE_POLL_MS);
+  tick();
 }
 
 async function startCam() {
@@ -170,16 +385,18 @@ async function startCam() {
   analyser.fftSize = 512;
   source.connect(analyser);
 
+  // Capture the composed canvas (camera + overlays) so recording includes what you see.
   const canvasStream = canvas.captureStream(15);
-  const audioTrack = stream.getAudioTracks()[0];
-  if (audioTrack) canvasStream.addTrack(audioTrack);
 
-  const options = {
-    mimeType: "video/webm;codecs=vp8,opus",
-    videoBitsPerSecond: 500000,
-    audioBitsPerSecond: 32000
-  };
-  mediaRecorder = new MediaRecorder(canvasStream, options);
+  // Mix mic audio into the recording.
+  const dest = audioCtx.createMediaStreamDestination();
+  source.connect(dest);
+  const mixedTrack = dest.stream.getAudioTracks()[0];
+  if (mixedTrack) canvasStream.addTrack(mixedTrack);
+
+  const options = { mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 700000, audioBitsPerSecond: 64000 };
+  const fallback = { videoBitsPerSecond: 700000 };
+  mediaRecorder = new MediaRecorder(canvasStream, (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(options.mimeType)) ? options : fallback);
   mediaRecorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   mediaRecorder.onstop = () => {
     recordingStart = null;
@@ -192,33 +409,22 @@ async function startCam() {
     chunks = [];
   };
 
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (SpeechRecognition) {
-    recognition = new SpeechRecognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.onresult = (e) => {
-      let final = "";
-      let interim = "";
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) final += t;
-        else interim += t;
-      }
-      if (final) {
-        lastTranscript = final;
-        fullTranscript.push(final);
-        const low = final.toLowerCase();
-        if (FILLER.some(f => low.includes(f))) {
-          silenceStart = Date.now()/1000 - 10;
-        }
-      }
-      subsEl.textContent = censor(interim || final || lastTranscript);
-    };
-    recognition.onend = () => { try { recognition.start(); } catch(e) {} };
-    recognition.onerror = () => {};
-    recognition.start();
-  }
+  // Rolling raw-audio buffer for Whisper transcription (WAV, no ffmpeg).
+  pcmSampleRate = audioCtx.sampleRate || 48000;
+  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  processor.onaudioprocess = (e) => {
+    const input = e.inputBuffer.getChannelData(0);
+    pcmChunks.push(new Float32Array(input));
+    const maxChunks = Math.ceil((pcmSampleRate * (WHISPER_WINDOW_SEC + 5)) / processor.bufferSize);
+    while (pcmChunks.length > maxChunks) pcmChunks.shift();
+  };
+  source.connect(processor);
+  processor.connect(audioCtx.destination);
+
+  startLiveWhisper();
+  scheduleGhost();
+  sessionStart = Date.now() / 1000;
+  pushFeed("status", "session started");
 }
 
 function getAudioLevel() {
@@ -236,18 +442,17 @@ function getAudioLevel() {
 function loop() {
   const now = Date.now() / 1000;
   audioLevel = getAudioLevel();
-
   const speakingNow = audioLevel > AUDIO_THRESHOLD;
+
   if (speakingNow) {
     isSpeaking = true;
     silenceStart = null;
     alarmPlayed = false;
-    wasSpeaking = true;
     pauseStart = null;
   } else {
     isSpeaking = false;
     if (!silenceStart) silenceStart = now;
-    if (wasSpeaking && !pauseStart) pauseStart = now;
+    if (!pauseStart) pauseStart = now;
   }
 
   let elapsed = 0;
@@ -258,76 +463,95 @@ function loop() {
 
   const ratio = Math.min(elapsed / SILENCE_LIMIT, 1);
   fill.style.height = (ratio * 100) + "%";
-  fill.style.opacity = (elapsed > 0 && Math.floor(now * (2 + ratio*8)) % 2) ? "0.7" : "0.35";
+  fill.style.opacity = (elapsed > 0 && Math.floor(now * (2 + ratio * 8)) % 2) ? "0.7" : "0.35";
 
   timerEl.textContent = `Silence: ${elapsed.toFixed(1)}s`;
   timerEl.style.color = elapsed < 40 ? "#0f0" : elapsed < 55 ? "#fa0" : "#f00";
-
-  if (recordingStart) {
-    totalEl.textContent = `Total: ${formatTime(now - recordingStart)}`;
-  } else {
-    totalEl.textContent = "Total: 00:00:00";
-  }
-
+  totalEl.textContent = recordingStart ? `Total: ${formatTime(now - recordingStart)}` : "Total: 00:00:00";
   statusEl.textContent = isSpeaking ? "SPEAKING" : "SILENT";
 
-  if (elapsed >= SILENCE_LIMIT && !alarmPlayed) {
-    alarmPlayed = true;
-    playAlarm();
-  }
+  if (elapsed >= SILENCE_LIMIT && !alarmPlayed) { alarmPlayed = true; playAlarm(); pushFeed("marker", "— 60 SECONDS OF SILENCE —"); }
 
+  // Hour markers since the session started.
+  const hoursIn = Math.floor((now - sessionStart) / 3600);
+  if (hoursIn > lastHourMarked) {
+    lastHourMarked = hoursIn;
+    pushFeed("marker", `— HOUR ${hoursIn} —`);
+  }
   if (elapsed > 0 && elapsed < SILENCE_LIMIT) {
     const interval = Math.max(0.15, 1.2 - ratio);
-    if (!loop.lastTick || now - loop.lastTick > interval) {
-      playTick();
-      loop.lastTick = now;
-    }
+    if (!loop.lastTick || now - loop.lastTick > interval) { playTick(); loop.lastTick = now; }
   }
 
   if (vid.readyState >= 2) drawFrame();
 
-  // Dynamic question: after speaking, then pausing 3-8s, and enough time since last question
-  if (pauseStart && fullTranscript.length > 1 && now - lastQuestion > 45) {
-    const pauseLen = now - pauseStart;
-    if (pauseLen > 3 && pauseLen < 12 && Math.random() < 0.015) {
-      lastQuestion = now;
-      pauseStart = null;
-      wasSpeaking = false;
-      askQuestion();
-    }
+  // Dynamic timing: ask during a natural pause when there is enough substance.
+  const sinceLast = now - lastQuestion;
+  const pauseLen = pauseStart ? (now - pauseStart) : 0;
+  const recentText = fullTranscript.slice(-6).join(" ").trim();
+  const hasSubstance = recentText.length > 40;
+  const ready = !askBusy && !isSpeaking && hasSubstance && sinceLast > MIN_ASK_GAP_SEC && pauseLen > 10 && pauseLen < 28;
+  if (ready && Math.random() < 0.02) {
+    lastQuestion = now;
+    pauseStart = null;
+    askQuestion("auto");
   }
 
   requestAnimationFrame(loop);
 }
 
-async function askQuestion() {
-  const recent = fullTranscript.slice(-8).join(" ") || "the person has been thinking out loud";
-  questionEl.textContent = "Thinking...";
+async function askQuestion(trigger = "manual") {
+  if (askBusy) return;
+  askBusy = true;
+  questionEl.textContent = "Listening (Whisper)...";
   questionEl.style.display = "block";
   try {
+    let recent = "";
+    try { recent = await transcribeWithWhisper(); } catch (e) { console.warn("Whisper unavailable, falling back to transcript buffer:", e); }
+    if (!recent) recent = fullTranscript.slice(-10).join(" ").trim();
+    if (!recent) recent = "the person has been thinking out loud but the transcript was unclear";
+
+    let older = "";
+    if (fullTranscript.length > 8) {
+      const pool = fullTranscript.slice(0, Math.max(1, fullTranscript.length - 4));
+      older = pool[Math.floor(Math.random() * pool.length)] || "";
+    }
+
+    questionEl.textContent = "Thinking...";
     const r = await fetch("http://localhost:11434/api/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "dolphin-mistral",
-        prompt: `You are a direct, unflinching interrogator. The person has been speaking freely. Do not shy away from explicit, sexual, illicit, shameful, or dark topics if they come up. Investigate whatever they just said. Recent speech:\n\"${recent.slice(-1200)}\"\nAsk ONE short, probing follow-up question. Be specific. Do not moralize or soften. Question only:`,
+        prompt: `You are a calm, curious interviewer in an experiment to understand a person and their context. You are not judging them. Be direct but human. The transcript may contain speech-to-text errors; ignore garbled words and focus on the clearest meaning.
+Recent speech:
+"${recent.slice(-1200)}"
+${older ? `Earlier thing they said:\n"${older.slice(-300)}"\n` : ""}${lastQuestionText ? `Do NOT repeat this previous question: "${lastQuestionText}"\n` : ""}Respond with exactly ONE short, specific, open follow-up question that helps understand the person or their context. No preamble, no explanation, no quotes, no labels. Output only the question text.`,
         stream: false
       })
     });
     if (!r.ok) throw new Error("Ollama error " + r.status);
     const data = await r.json();
-    const q = (data.response || "").split("\n")[0].trim();
+    let q = (data.response || "").trim().split("\n").find(line => line.trim()) || "";
+    q = q.replace(/^(question|follow-?up question|q)\s*[:\-]\s*/i, "").trim();
+    q = q.replace(/^["'`]+|["'`]+$/g, "").trim();
     if (q) {
+      lastQuestionText = q;
+      questionEl.dataset.lastQuestion = q;
       questionEl.textContent = q;
       speakInterrogator(q);
-      setTimeout(() => questionEl.style.display = "none", 25000);
+      pushFeed("question", q);
+      setTimeout(() => { questionEl.style.display = "none"; questionEl.textContent = ""; }, 25000);
     } else {
       questionEl.textContent = "No question returned";
+      setTimeout(() => { questionEl.style.display = "none"; questionEl.textContent = ""; }, 4000);
     }
   } catch (e) {
     questionEl.textContent = "Ollama error: " + e.message;
     console.error(e);
-    setTimeout(() => questionEl.style.display = "none", 8000);
+    setTimeout(() => { questionEl.style.display = "none"; questionEl.textContent = ""; }, 8000);
+  } finally {
+    askBusy = false;
   }
 }
 
@@ -343,16 +567,32 @@ document.getElementById("recBtn").onclick = () => {
     document.getElementById("recBtn").textContent = "Stop Rec";
   }
 };
+document.getElementById("resetBtn").onclick = () => { silenceStart = null; alarmPlayed = false; isSpeaking = true; };
+document.getElementById("askBtn").onclick = () => { askQuestion("manual"); };
 
-document.getElementById("resetBtn").onclick = () => {
-  silenceStart = null;
-  alarmPlayed = false;
-  isSpeaking = true;
+// Live link (from the local server once the tunnel is up).
+let shareLink = null;
+const liveBtn = document.getElementById("liveBtn");
+async function refreshLiveInfo() {
+  try {
+    const info = await (await fetch(LIVE_INFO_URL, { cache: "no-store" })).json();
+    shareLink = info.share_link;
+    liveBtn.classList.toggle("on", !!shareLink);
+    liveBtn.textContent = shareLink ? `Live: copy link (${info.text_viewers} reading)` : "Live: off";
+  } catch (e) { liveBtn.textContent = "Live: off"; }
+}
+liveBtn.onclick = async () => {
+  if (!shareLink) return;
+  try { await navigator.clipboard.writeText(shareLink); liveBtn.textContent = "Copied!"; }
+  catch (e) { prompt("Live link:", shareLink); }
 };
+setInterval(refreshLiveInfo, 10000);
+refreshLiveInfo();
 
-document.getElementById("askBtn").onclick = () => {
-  askQuestion();
-};
+// H hides the buttons so they don't show on stream.
+document.addEventListener("keydown", e => {
+  if (e.key === "h" || e.key === "H") document.getElementById("controls").classList.toggle("hidden");
+});
 
 startCam().then(() => loop());
 </script>
