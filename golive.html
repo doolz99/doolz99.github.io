@@ -637,11 +637,10 @@ function drawPile(t, wash) {
     ctx.save();                                                   // no animation: it's just there
     ctx.translate(e.x + w / 2, e.y + h / 2); ctx.rotate(e.rot);
     ctx.shadowColor = "rgba(0,0,0,0.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
-    ctx.fillStyle = "#fff"; ctx.fillRect(-w / 2 - 5, -h / 2 - 5, w + 10, h + 10);
-    ctx.shadowColor = "transparent";
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    ctx.shadowColor = "transparent";
     const dark = Math.min(0.6, (n - 1 - i) * 0.035);              // older layers sink into the dark
-    if (dark > 0) { ctx.fillStyle = `rgba(0,0,0,${dark})`; ctx.fillRect(-w / 2 - 5, -h / 2 - 5, w + 10, h + 10); }
+    if (dark > 0) { ctx.fillStyle = `rgba(0,0,0,${dark})`; ctx.fillRect(-w / 2, -h / 2, w, h); }
     ctx.restore();
   });
   if (wash > 0 && n) { ctx.fillStyle = `rgba(255,255,255,${wash * 0.7})`; ctx.fillRect(0, TOP, CAM_W, MID_B - TOP); }
