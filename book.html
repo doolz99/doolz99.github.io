@@ -82,7 +82,7 @@
       h.paras.push({ kind: "topic", text: e.text, when: `${Math.floor(off / 3600)}:${String(Math.floor(off % 3600 / 60)).padStart(2, "0")}` });
       lastT = 0;
     }
-    else if (e.type === "marker" && /SILENCE/.test(e.text)) { h.paras.push({ kind: "mark", text: e.text }); lastT = 0; }
+    else if (e.type === "marker" && /SILENCE|TABBED|LOOKED/.test(e.text)) { h.paras.push({ kind: "mark", text: e.text }); lastT = 0; }
   }
   const words = events.filter(e => e.type === "caption").reduce((n, e) => n + e.text.split(/\s+/).filter(Boolean).length, 0);
   const date = new Date(run.started).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });

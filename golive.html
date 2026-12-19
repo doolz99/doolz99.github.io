@@ -19,6 +19,7 @@
 <p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
 URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
 <p>Leave blank to use the stage's AI.</p>
+<p><label><input type="checkbox" id="gaze" checked> Show when I look away from the screen (face tracking on this computer)</label></p>
 <p><label><input type="checkbox" id="hq" checked> High-quality recording (6 Mbps - untick if your upload is slow)</label></p>
 <p><label><input type="checkbox" id="spicy"> Spicy interviewer: nosy, lurid, uncomfortable questions (say "pass" to skip one)</label></p>
 <p><label><input type="checkbox" id="school" checked> School flashback sounds while I'm silent (use headphones so the mic doesn't pick them up)</label></p>
@@ -65,6 +66,7 @@ async function stageStatus() {
 }
 
 async function initSetup() {
+  try { if (localStorage.lcGaze === "0") $("gaze").checked = false; } catch (e) {}
   try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; if (localStorage.lcHq === "0") $("hq").checked = false; } catch (e) {}
   try { if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
@@ -773,6 +775,96 @@ function drawStopwatch(cx, cy, r, secs) {         // the 60-second silence clock
   ctx.fillText(secs > 0 ? String(Math.floor(Math.min(secs, 99))) : "", cx, cy + r * 0.55);
   ctx.restore();
 }
+// ---------- attention: tabbed in? looking at the screen?
+const attn = { tabOut: 0, tabCount: 0, tabTotal: 0, lookFrom: 0, lookCount: 0, lookTotal: 0, away: false,
+               noFace: false, marks: [] };            // marks: [{t: run seconds, kind: "tab" | "look"}]
+function attnLog(kind, secs) {
+  const t = started ? Date.now() / 1000 - started - secs : 0;
+  attn.marks.push({ t, kind });
+  const d = secs >= 60 ? `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}` : `${Math.round(secs)}s`;
+  if (live) pushFeed("marker", kind === "tab" ? `— TABBED OUT ${d} —` : `— LOOKED AWAY ${d} —`);
+}
+function updateTab() {                               // is this window the one in front?
+  if (!started || onBreak) return;
+  const inFront = !document.hidden && document.hasFocus(), nowS = Date.now() / 1000;
+  if (!inFront && !attn.tabOut) attn.tabOut = nowS;
+  if (inFront && attn.tabOut) {
+    const secs = nowS - attn.tabOut; attn.tabOut = 0;
+    if (secs >= 1) { attn.tabCount++; attn.tabTotal += secs; attnLog("tab", secs); }
+  }
+}
+let faceLm = null, faceBusy = false, lastFace = 0, faceSeen = 0, base = null, baseSamples = [];
+let lookAwaySince = 0, lookBackSince = 0;
+async function startFaceTracking() {
+  try {
+    const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
+    const v = await import(V + "/vision_bundle.mjs");
+    const files = await v.FilesetResolver.forVisionTasks(V + "/wasm");
+    const opts = d => ({ baseOptions: { delegate: d, modelAssetPath:
+      "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" },
+      runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true });
+    try { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("GPU")); }
+    catch (e) { faceLm = await v.FaceLandmarker.createFromOptions(files, opts("CPU")); }
+  } catch (e) { console.warn("face tracking unavailable", e); warn("Couldn't start the look-away tracking.", 5000); }
+}
+function headAngles(m) {                             // yaw / pitch in degrees from the face's transform matrix
+  const d = m.data, R = (r, c) => d[c * 4 + r];
+  return { yaw: Math.atan2(-R(2, 0), Math.hypot(R(2, 1), R(2, 2))) * 57.3, pitch: Math.atan2(R(2, 1), R(2, 2)) * 57.3 };
+}
+function updateGaze(t) {
+  if (!faceLm || faceBusy || t - lastFace < 200 || cam.readyState < 2 || !started || onBreak) return;   // 5 times a second
+  faceBusy = true; lastFace = t;
+  let away = false, noFace = false;
+  try {
+    const r = faceLm.detectForVideo(cam, t);
+    if (!r.faceLandmarks || !r.faceLandmarks.length) { noFace = true; away = true; }
+    else {
+      faceSeen = t;
+      const a = r.facialTransformationMatrixes && r.facialTransformationMatrixes[0] ? headAngles(r.facialTransformationMatrixes[0]) : { yaw: 0, pitch: 0 };
+      const bs = {}; ((r.faceBlendshapes[0] || {}).categories || []).forEach(c => bs[c.categoryName] = c.score);
+      // the first ~20 seconds of face = "looking at the screen" for this camera's angle
+      if (!base) { baseSamples.push(a); if (baseSamples.length >= 100) { const med = k => baseSamples.map(x => x[k]).sort((p, q) => p - q)[50]; base = { yaw: med("yaw"), pitch: med("pitch") }; } }
+      const b = base || { yaw: 0, pitch: 0 };
+      const dy = Math.abs(a.yaw - b.yaw), dp = a.pitch - b.pitch;
+      const eyesDown = ((bs.eyeLookDownLeft || 0) + (bs.eyeLookDownRight || 0)) / 2;
+      const eyesSide = Math.max(((bs.eyeLookOutLeft || 0) + (bs.eyeLookInRight || 0)) / 2, ((bs.eyeLookInLeft || 0) + (bs.eyeLookOutRight || 0)) / 2);
+      away = dy > GAZE.yaw || Math.abs(dp) > GAZE.pitch || eyesDown > GAZE.eyesDown || eyesSide > GAZE.eyesSide;
+    }
+  } catch (e) {}
+  faceBusy = false;
+  const nowS = Date.now() / 1000;
+  if (away) {                                        // away for 1 s before it counts; back for 0.5 s before it ends
+    lookBackSince = 0;
+    if (!lookAwaySince) lookAwaySince = nowS;
+    if (!attn.away && nowS - lookAwaySince >= 1) { attn.away = true; attn.lookFrom = lookAwaySince; }
+  } else {
+    lookAwaySince = 0;
+    if (attn.away) {
+      if (!lookBackSince) lookBackSince = nowS;
+      if (nowS - lookBackSince >= 0.5) {
+        const secs = lookBackSince - attn.lookFrom; attn.away = false; lookBackSince = 0;
+        if (secs >= 2) { attn.lookCount++; attn.lookTotal += secs; if (secs >= 5) attnLog("look", secs); }
+      }
+    }
+  }
+  attn.noFace = noFace;
+}
+const GAZE = { yaw: 22, pitch: 18, eyesDown: 0.55, eyesSide: 0.65 };   // how far counts as looking away
+function fmtShort(s) { s = Math.floor(s); return s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`; }
+function drawAttention() {
+  if (!started) return;
+  const nowS = Date.now() / 1000;
+  const tabTxt = attn.tabOut ? `TABBED OUT ${fmtShort(nowS - attn.tabOut)}` : "tabbed in";
+  const after = txt => { ctx.font = F(15); return 18 + ctx.measureText(txt).width + 12; };
+  hudText(`● ${tabTxt}`, 18, 86, 15, "left", attn.tabOut ? "#ff4040" : "#7dff7d");
+  hudText(`tabbed out ${attn.tabCount}×${attn.tabTotal ? " (" + fmtShort(attn.tabTotal) + ")" : ""}`, after(`● ${tabTxt}`), 86, 13, "left", "#ddd");
+  if (faceLm) {
+    const awayNow = attn.away ? (attn.noFace ? `no face ${fmtShort(nowS - attn.lookFrom)}` : `LOOKING AWAY ${fmtShort(nowS - attn.lookFrom)}`) : "eyes on screen";
+    hudText(`● ${awayNow}`, 18, 106, 15, "left", attn.away ? "#ffb030" : "#7dff7d");
+    hudText(`looked away ${attn.lookCount}×${attn.lookTotal ? " (" + fmtShort(attn.lookTotal) + ")" : ""}${base ? "" : " · calibrating"}`, after(`● ${awayNow}`), 106, 13, "left", "#ddd");
+  }
+}
+
 function hudText(text, x, y, size, align, color) {   // white text with a soft dark outline: readable over video
   ctx.save(); ctx.font = F(size); ctx.textAlign = align || "left";
   ctx.lineJoin = "round"; ctx.lineWidth = Math.max(3, size / 5); ctx.strokeStyle = "rgba(0,0,0,0.75)";
@@ -812,6 +904,7 @@ function drawBands(silentFor) {
   for (let h = 6; h < 24; h += 6) ctx.fillRect((h / 24) * W, 0, 1, 10);
   for (const qt of questionTimes) { ctx.fillStyle = "#000"; ctx.fillRect((qt / TARGET) * W, 7, 1, 3); }
   for (const tp of topicTimes) { ctx.fillStyle = "#ffd400"; ctx.fillRect((tp.t / TARGET) * W - 1, 0, 3, 12); }
+  for (const m of attn.marks) { ctx.fillStyle = m.kind === "tab" ? "#ff3030" : "#ff9a20"; ctx.fillRect((m.t / TARGET) * W, 0, 2, 9); }
   if (nowI >= 0) { ctx.fillStyle = "#e00"; ctx.fillRect(Math.min(1, nowI * SLICE / TARGET) * W - 1, 0, 3, 12); }
   // bottom edge: last 10 minutes, scrolling; the current silence shows as a growing bar
   const bh = 24, y0 = H - bh, n1 = 300, bw = W / n1;
@@ -948,6 +1041,7 @@ function frame() {
   const runText = !started ? "not live" : runT >= TARGET ? `24 HOURS COMPLETE · ${fmt(runT)}` : `HOUR ${hourNow + 1} OF 24 · ${fmt(runT)}`;
   hudText(runText, 18, 40, 24);
   hudText(`${totalWords.toLocaleString()} words · ${pace()} per minute${onBreak ? " · break" : ""}`, 18, 63, 16);
+  updateTab(); updateGaze(t); drawAttention();
   hudText(clock, W - 18, 40, 17, "right");
   hudText(live ? `${name} · ${viewers} watching` : name, W - 18, 61, 16, "right");
 
@@ -1136,6 +1230,8 @@ $("startBtn").onclick = async () => {
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
   startDrawing(); scheduleGhost();
+  try { localStorage.lcGaze = $("gaze").checked ? "1" : "0"; } catch (e) {}
+  if ($("gaze").checked) startFaceTracking();
   try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; localStorage.lcHq = $("hq").checked ? "1" : "0"; } catch (e) {}
   loadSchool();
   if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
@@ -1144,7 +1240,7 @@ $("startBtn").onclick = async () => {
   $("goBtn").disabled = false;
 };
 
-if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, updateSchool, school, drawStrips, flashbackLook, drawStopwatch };
+if (new URLSearchParams(location.search).has("debug")) window.__lc = { addToPage, onChapter, onImage, onPile, countWords, startChapter, pile, updateSchool, school, drawStrips, flashbackLook, drawStopwatch, attn };
 initSetup();
 })();
 </script>

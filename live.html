@@ -186,7 +186,7 @@
       sh.body.insertAdjacentHTML("beforeend", `<h3>${esc(e.text)}</h3>`); sh.lastP = null; lastCaptionT = 0; return;
     }
     if (e.type === "marker") {
-      if (!/SILENCE/i.test(e.text)) return;
+      if (!/SILENCE|TABBED|LOOKED/i.test(e.text)) return;
       const sh = sheetFor(hour); sh.body.insertAdjacentHTML("beforeend", `<p class="mark">${esc(e.text)}</p>`); sh.lastP = null; lastCaptionT = 0; return;
     }
     if (e.type === "question") {
