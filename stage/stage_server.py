@@ -203,6 +203,7 @@ class Session:
         self.ws_connected = False
         self.last_question = ""
         self.last_question_at = 0
+        self.master = None           # the master recording: exactly what the browser sends, kept as-is
         (self.dir / "meta.json").write_text(json.dumps({
             "id": self.id, "name": self.name, "started": self.started}), encoding="utf-8")
 
@@ -210,7 +211,28 @@ class Session:
     def elapsed(self):
         return now() - self.started
 
+    def open_master(self):
+        """Each connection from the browser starts a new part of the master recording."""
+        self.close_master()
+        d = self.dir / "master"
+        d.mkdir(exist_ok=True)
+        parts = master_parts(self.dir)
+        name = f"part_{len(parts) + 1:03d}.webm"
+        parts.append({"file": name, "start": now()})
+        (d / "parts.json").write_text(json.dumps(parts), encoding="utf-8")
+        self.master = open(d / name, "ab")
+        self.master_flushed = now()
+
+    def close_master(self):
+        f, self.master = getattr(self, "master", None), None
+        if f:
+            try:
+                f.close()
+            except Exception:
+                pass
+
     def start_ffmpeg(self):
+        self.open_master()
         args = [FFMPEG, "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts", "-i", "pipe:0",
                 "-map", "0:v", "-map", "0:a?",
@@ -242,6 +264,17 @@ class Session:
         threading.Thread(target=pump, args=(self.ffmpeg,), daemon=True).start()
 
     def write(self, data: bytes):
+        f = self.master
+        if f:                                   # master first: it's kept even if the stream encoder trips up
+            try:
+                f.write(data)
+                if now() - self.master_flushed > 5:
+                    f.flush()
+                    self.master_flushed = now()
+            except Exception as e:
+                print("!! master recording write failed:", e)
+                self.master = None
+            self.last_data = now()
         p = self.ffmpeg
         if p and p.poll() is None:
             p.stdin.write(data)
@@ -249,6 +282,7 @@ class Session:
             self.last_data = now()
 
     def stop_ffmpeg(self):
+        self.close_master()
         p, self.ffmpeg = self.ffmpeg, None
         if not p:
             return
@@ -324,13 +358,16 @@ UNFINISHED = DATA / "unfinished-runs"
 def keep_unfinished(s, duration):
     """A run that stopped short of 24 hours: keep its hour MP4s and transcript (on this PC only, not published)."""
     try:
-        for h in range(1, int(duration // HOUR) + 2):
-            export_hour(s.id, s.started, h)
+        if not build_from_master(s.id, s.started):
+            for h in range(1, int(duration // HOUR) + 2):
+                export_hour(s.id, s.started, h)
         dest = UNFINISHED / s.id
         dest.mkdir(parents=True, exist_ok=True)
         if (s.dir / "hours").exists():
             for f in (s.dir / "hours").glob("hour_*.mp4"):
                 shutil.move(str(f), str(dest / f.name))
+        if (s.dir / "run.mp4").exists():
+            shutil.move(str(s.dir / "run.mp4"), str(dest / "run.mp4"))
         for name in ("transcript.jsonl", "pile.jsonl", "chapters.json", "meta.json"):
             if (s.dir / name).exists():
                 shutil.copyfile(s.dir / name, dest / name)
@@ -342,11 +379,155 @@ def keep_unfinished(s, duration):
 export_lock = threading.Lock()
 
 
+def master_parts(d):
+    try:
+        return json.loads((d / "master" / "parts.json").read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def probe(path):
+    """(duration in seconds, video codec) using ffmpeg itself (the stage has no ffprobe)."""
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, creationflags=flags, timeout=120)
+        info = r.stderr.decode("utf-8", "replace")
+    except Exception:
+        return 0.0, ""
+    m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", info)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    c = re.search(r"Stream #\S+.*?Video:\s*(\w+)", info)
+    return dur, (c.group(1) if c else "")
+
+
+def ff(args, timeout=None):
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    return subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args],
+                          capture_output=True, creationflags=flags, timeout=timeout)
+
+
+def build_from_master(sid, started):
+    """Make the hour files and the full run.mp4 from the master recording (no second compression of the picture).
+    Returns True if it worked. Only for H.264 masters (what Chrome and Edge send)."""
+    d = SESSIONS / sid
+    parts = master_parts(d)
+    if not parts:
+        return False
+    work = d / "master"
+    with export_lock:
+        # 1. tidy each part (browser recordings have no index or duration), note how long it really is
+        fixed = []
+        for p in parts:
+            src, out = work / p["file"], work / (p["file"].rsplit(".", 1)[0] + ".mkv")
+            if not src.exists() or src.stat().st_size < 10000:
+                continue
+            if not out.exists():
+                r = ff(["-fflags", "+genpts", "-i", str(src), "-map", "0", "-c", "copy", str(out)])
+                if r.returncode != 0 or not out.exists():
+                    print(f"!! master part {p['file']} couldn't be read: {r.stderr.decode('utf-8', 'replace')[-200:]}")
+                    continue
+            dur, _ = probe(out)
+            if dur > 0:
+                fixed.append({**p, "mkv": out, "dur": dur})
+        if not fixed:
+            return False
+        codec = probe(fixed[0]["mkv"])[1]
+        if codec != "h264":
+            print(f"== master recording is {codec or 'unknown'}, not H.264 - using the stream copy for the MP4s")
+            return False
+        # 2. one continuous file (reconnect gaps close up, like the stream)
+        lst = work / "parts.txt"
+        lst.write_text("".join(f"file '{p['mkv'].as_posix()}'\n" for p in fixed), encoding="utf-8")
+        whole = work / "whole.mkv"
+        r = ff(["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0", "-c", "copy", str(whole)])
+        if r.returncode != 0 or not whole.exists():
+            print("!! master join failed:", r.stderr.decode("utf-8", "replace")[-200:])
+            return False
+        # 3. where each hour mark (run clock) falls in the joined file
+        cuts, offset = [], 0.0
+        total = sum(p["dur"] for p in fixed)
+        h = 1
+        while True:
+            mark = started + h * HOUR
+            if mark >= fixed[-1]["start"] + fixed[-1]["dur"]:
+                break
+            off = 0.0
+            for p in fixed:
+                if mark < p["start"]:
+                    break                        # the mark fell in a gap: cut where the next part starts
+                off_in = mark - p["start"]
+                if off_in < p["dur"]:
+                    off += off_in
+                    break
+                off += p["dur"]
+            if 0 < off < total:
+                cuts.append(round(off, 3))
+            h += 1
+        # 4. hour files (video copied exactly; Opus sound becomes AAC so editors like Vegas can read it)
+        tmpdir = d / "hours.new"
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        tmpdir.mkdir()
+        seg = ["-f", "segment", "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
+               "-reset_timestamps", "1", "-segment_start_number", "1"]
+        if cuts:
+            seg += ["-segment_times", ",".join(str(c) for c in cuts)]
+        else:
+            seg += ["-segment_time", str(10 ** 9)]
+        r = ff(["-i", str(whole), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                *seg, str(tmpdir / "hour_%02d.mp4")])
+        if r.returncode != 0 or not list(tmpdir.glob("hour_*.mp4")):
+            print("!! master hour files failed:", r.stderr.decode("utf-8", "replace")[-200:])
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return False
+        # 5. the whole run as one MP4
+        run_tmp = d / "run.tmp.mp4"
+        r = ff(["-i", str(whole), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", str(run_tmp)])
+        if r.returncode != 0 or not run_tmp.exists() or run_tmp.stat().st_size < whole.stat().st_size * 0.8:
+            print("!! master run.mp4 failed:", r.stderr.decode("utf-8", "replace")[-200:])
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return False
+        # 6. swap in the master-quality files, then clear the working copies
+        shutil.rmtree(d / "hours", ignore_errors=True)
+        tmpdir.replace(d / "hours")
+        run_tmp.replace(d / "run.mp4")
+        shutil.rmtree(work, ignore_errors=True)
+    n = len(list((d / "hours").glob("hour_*.mp4")))
+    print(f"== master-quality MP4s ready: run.mp4 + {n} hour files ({(d / 'run.mp4').stat().st_size / 1e9:.1f} GB)")
+    return True
+
+
 def export_mp4(sid):
     """Join a kept run's pieces into one MP4 (no re-encoding), check it, then delete the pieces."""
     d = SESSIONS / sid
     playlist, out, tmp = d / "index.m3u8", d / "run.mp4", d / "run.tmp.mp4"
-    if out.exists() or not playlist.exists():
+    if out.exists() or not (playlist.exists() or (d / "master").exists()):
+        return
+    try:
+        meta_started = json.loads((d / "meta.json").read_text(encoding="utf-8"))["started"]
+        if isinstance(meta_started, str):
+            meta_started = datetime.fromisoformat(meta_started).timestamp()
+        if build_from_master(sid, meta_started):
+            for p in d.glob("seg_*.ts"):           # the stream pieces aren't needed any more
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+            try:
+                playlist.unlink()
+            except Exception:
+                pass
+            items = load_past()
+            for m in items:
+                if m["id"] == sid:
+                    m["mp4"] = True
+                    m["mp4_gb"] = round(out.stat().st_size / 1e9, 2)
+            save_past(items)
+            publish_past()
+            return
+    except Exception as e:
+        print("!! master recording export:", e)
+    if not playlist.exists():
         return
     try:                                    # any hour not saved yet (the last one, or after a crash) - before the pieces go
         started = json.loads((d / "meta.json").read_text(encoding="utf-8"))["started"]

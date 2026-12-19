@@ -19,6 +19,7 @@
 <p>The interviewer's questions are written by the AI on the stage. To use your own Ollama on this computer instead:<br>
 URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26"> model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
 <p>Leave blank to use the stage's AI.</p>
+<p><label><input type="checkbox" id="hq" checked> High-quality recording (6 Mbps - untick if your upload is slow)</label></p>
 <p><label><input type="checkbox" id="spicy"> Spicy interviewer: nosy, lurid, uncomfortable questions (say "pass" to skip one)</label></p>
 <p><label><input type="checkbox" id="school" checked> School flashback sounds while I'm silent (use headphones so the mic doesn't pick them up)</label></p>
 </details>
@@ -64,7 +65,7 @@ async function stageStatus() {
 }
 
 async function initSetup() {
-  try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; } catch (e) {}
+  try { if (localStorage.lcSpicy === "1") $("spicy").checked = true; if (localStorage.lcHq === "0") $("hq").checked = false; } catch (e) {}
   try { if (localStorage.lcSchool === "0") $("school").checked = false; } catch (e) {}
   try { $("ollamaUrl").value = localStorage.lcOllamaUrl || ""; $("ollamaModel").value = localStorage.lcOllamaModel || ""; } catch (e) {}
   SRC = await findStage();
@@ -980,7 +981,9 @@ function startDrawing() {
 
 // ---------------------------------------------------------------- streaming to the stage
 function pickMime() {
-  const opts = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm", "video/mp4"];
+  // H.264 first: usually done by the graphics chip (light on the processor), and the stage keeps it as-is for the master
+  const opts = ["video/webm;codecs=h264,opus", "video/webm;codecs=avc1,opus", "video/webm;codecs=vp8,opus",
+                "video/webm;codecs=vp9,opus", "video/webm", "video/mp4"];
   return opts.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
 }
 
@@ -991,7 +994,9 @@ function startRecorder() {
     if (a) recStream.addTrack(a);
   }
   const mimeType = pickMime();
-  recorder = new MediaRecorder(recStream, { mimeType, videoBitsPerSecond: 2500000, audioBitsPerSecond: 96000 });
+  const hq = $("hq").checked;           // high quality: this is the master recording the exports are made from
+  recorder = new MediaRecorder(recStream, { mimeType, videoBitsPerSecond: hq ? 6000000 : 2500000,
+    audioBitsPerSecond: hq ? 160000 : 96000, videoKeyFrameIntervalDuration: 2000 });
   recorder.ondataavailable = e => {
     if (e.data && e.data.size && ws && ws.readyState === 1) {
       ws.send(e.data);
@@ -1121,7 +1126,7 @@ $("startBtn").onclick = async () => {
   $("setup").style.display = "none"; $("studio").style.display = "block";
   canvas.style.maxWidth = "100%";
   startDrawing(); scheduleGhost();
-  try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; } catch (e) {}
+  try { localStorage.lcSchool = $("school").checked ? "1" : "0"; localStorage.lcSpicy = $("spicy").checked ? "1" : "0"; localStorage.lcHq = $("hq").checked ? "1" : "0"; } catch (e) {}
   loadSchool();
   if (stageCaptions) setState("Ready. Captions run on the stage. Press Go live when you're ready.");
   else startWhisper();
