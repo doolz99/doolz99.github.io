@@ -453,6 +453,7 @@ async function ask(manual = false) {
       clearTimeout(timer);
       const d = await r.json();
       if (d.question) q = d.question;
+      else if (d.reason === "captions busy" && manual) { warn(`Questions are paused for ${Math.ceil(d.wait / 60)} min while the captions catch up.`, 5000); manual = false; }
     } catch (e) {}
   }
   lastAsk = Date.now() / 1000;

@@ -682,6 +682,16 @@ def find_whisper_python():
 
 
 caption_restarts = []           # times Whisper had to be restarted
+caption_load = []               # (seconds of work, seconds of speech) for recent phrases
+strain = {"until": 0.0}         # while captions struggle, the AI interviewer waits (it shares the graphics card)
+STRAIN_COOLDOWN = 300
+
+
+def caption_strained(reason):
+    fresh = strain["until"] < now()
+    strain["until"] = now() + STRAIN_COOLDOWN
+    if fresh:
+        print(f"== captions are struggling ({reason}) - AI questions paused for {STRAIN_COOLDOWN // 60} min")
 shutting_down = [False]
 
 
@@ -708,6 +718,8 @@ def start_transcriber(model=None, device=None):
             line = raw.decode("utf-8", "replace").rstrip()
             if line and "Warning" not in line and "%|" not in line:
                 print("[captions]", line)
+            if "falling behind" in line.lower() or "FALLING BEHIND" in line:
+                caption_strained("falling behind")
 
     def outs(p):
         global captions_ok
@@ -720,6 +732,12 @@ def start_transcriber(model=None, device=None):
                 captions_ok = True
                 print(f"Live captions: Whisper {msg.get('model')} ready ({msg.get('device')}).")
             elif msg.get("text") and MAIN_LOOP:
+                if msg.get("secs"):
+                    caption_load.append((float(msg.get("took") or 0), float(msg["secs"])))
+                    del caption_load[:-8]
+                    work, speech = sum(a for a, _ in caption_load), sum(b for _, b in caption_load)
+                    if len(caption_load) >= 4 and speech and work / speech > 0.85:
+                        caption_strained(f"{work / speech:.2f}s of work per second of speech")
                 sure = msg.get("lp") is None or (msg.get("lp", 0) > -0.9 and msg.get("nsp", 0) < 0.6)
                 asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"], sure), MAIN_LOOP)
         captions_ok = False
@@ -2122,6 +2140,8 @@ async def ask(request: Request):
         return JSONResponse({"error": "not the live streamer"}, status_code=403)
     if not ai_ok:
         return {"fallback": True, "reason": "ai offline"}
+    if strain["until"] > now():
+        return {"fallback": True, "reason": "captions busy", "wait": int(strain["until"] - now())}
     if ai_busy.locked():
         return {"fallback": True, "reason": "busy"}
     try:
