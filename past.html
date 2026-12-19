@@ -102,7 +102,10 @@
     // One MP4 for the whole run.
     video.src = `${base}/vod/${encodeURIComponent(id)}.mp4`;
     video.onerror = () => { $("note").textContent = "The video server is offline right now. The transcript is still here."; };
-    $("note").innerHTML = `<a href="${base}/vod/${encodeURIComponent(id)}.mp4?download=1">download mp4</a>` + (run.mp4_gb ? ` (${run.mp4_gb} GB)` : "");
+    const hrs = Math.ceil(run.duration / 3600);
+    $("note").innerHTML = `<a href="${base}/vod/${encodeURIComponent(id)}.mp4?download=1">download mp4</a>` + (run.mp4_gb ? ` (${run.mp4_gb} GB)` : "")
+      + `<br>one hour at a time: ` + Array.from({ length: hrs }, (_, k) =>
+        `<a href="${base}/vod/${encodeURIComponent(id)}/hour/${k + 1}.mp4?download=1">${k + 1}</a>`).join(" ");
     return;
   }
   const url = `${base}/vod/${encodeURIComponent(id)}/index.m3u8`;

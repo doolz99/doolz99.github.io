@@ -325,6 +325,15 @@ def export_mp4(sid):
     playlist, out, tmp = d / "index.m3u8", d / "run.mp4", d / "run.tmp.mp4"
     if out.exists() or not playlist.exists():
         return
+    try:                                    # any hour not saved yet (the last one, or after a crash) - before the pieces go
+        started = json.loads((d / "meta.json").read_text(encoding="utf-8"))["started"]
+        segs = sorted(d.glob("seg_*.ts"))
+        if segs:
+            last = segs[-1].stat().st_mtime
+            for h in range(1, int((last - started) // HOUR) + 2):
+                export_hour(sid, started, h)
+    except Exception as e:
+        print("!! hourly MP4s:", e)
     with export_lock:                       # one export at a time
         segs = sorted(d.glob("seg_*.ts"))
         seg_bytes = sum(p.stat().st_size for p in segs)
@@ -1850,8 +1859,42 @@ def hour_text(s, hour):
     return " ".join(lines)
 
 
+def export_hour(sid, started, hour):
+    """Save one finished hour of a run as its own MP4 (hours/hour_01.mp4 ...), copied from the pieces, no re-encoding.
+    Hour N holds the pieces that finished between N-1 and N hours after the start."""
+    d = SESSIONS / sid
+    lo, hi = started + (hour - 1) * HOUR, started + hour * HOUR
+    segs = [p for p in sorted(d.glob("seg_*.ts")) if lo < p.stat().st_mtime <= hi + 2]
+    if not segs:
+        return
+    out_dir = d / "hours"
+    out_dir.mkdir(exist_ok=True)
+    out, tmp, lst = out_dir / f"hour_{hour:02d}.mp4", out_dir / f"hour_{hour:02d}.tmp.mp4", out_dir / f"hour_{hour:02d}.txt"
+    if out.exists():
+        return
+    lst.write_text("".join(f"file '{p.as_posix()}'\n" for p in segs), encoding="utf-8")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with export_lock:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                            "-i", str(lst), "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp)],
+                           capture_output=True, creationflags=flags)
+    try:
+        lst.unlink()
+    except Exception:
+        pass
+    if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > sum(p.stat().st_size for p in segs) * 0.8:
+        tmp.replace(out)
+        print(f"== hour {hour} saved: {out} ({out.stat().st_size / 1e9:.2f} GB)")
+    else:
+        print(f"!! hour {hour} MP4 failed: {r.stderr.decode('utf-8', 'replace')[-200:]}")
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+
+
 async def chapter_watcher():
-    """When an hour of the run finishes: give it a title and a cover picture."""
+    """When an hour of the run finishes: save it as an MP4, give it a title and a cover picture."""
     while True:
         await asyncio.sleep(20)
         s = current
@@ -1861,6 +1904,7 @@ async def chapter_watcher():
         while getattr(s, "chapters_done", 0) < done and current is s:
             hour = getattr(s, "chapters_done", 0)
             s.chapters_done = hour + 1
+            asyncio.create_task(run_in_threadpool(export_hour, s.id, s.started, hour + 1))
             text = await run_in_threadpool(hour_text, s, hour)
             title = ""
             if text.strip():
@@ -2038,6 +2082,20 @@ async def vod_mp4(sid: str, download: int = 0):
     headers = {"Cache-Control": "public, max-age=86400"}
     if download:
         headers["Content-Disposition"] = f'attachment; filename="LiveChallenge-{sid}.mp4"'
+    return FileResponse(path, media_type="video/mp4", headers=headers)
+
+
+@app.get("/vod/{sid}/hour/{n}.mp4")
+async def vod_hour(sid: str, n: int, download: int = 0):
+    """One hour of a kept run as its own MP4."""
+    if not ID_RE.match(sid) or sid not in past_ids() or not 1 <= n <= 48:
+        return Response(status_code=404)
+    path = SESSIONS / sid / "hours" / f"hour_{n:02d}.mp4"
+    if not path.exists():
+        return Response(status_code=404)
+    headers = {"Cache-Control": "public, max-age=86400"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="LiveChallenge-{sid}-hour{n:02d}.mp4"'
     return FileResponse(path, media_type="video/mp4", headers=headers)
 
 
