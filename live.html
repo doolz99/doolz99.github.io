@@ -10,8 +10,8 @@
 <p>LiveChallenge: <span id="state">connecting...</span> <span id="who"></span> <span id="viewers"></span><span id="dot"></span></p>
 <div id="prog" hidden><div></div></div>
 <p id="overlay">connecting...</p>
-<video id="video" width="640" playsinline muted autoplay></video><br>
-<button id="unmute" style="display:none">sound on</button>
+<div id="gate" style="display:none;width:640px;max-width:100%;aspect-ratio:16/9;margin:0 auto;border:1px solid #000;cursor:pointer;align-items:center;justify-content:center">click to watch</div>
+<video id="video" width="640" playsinline muted autoplay style="display:none;max-width:100%;margin:0 auto"></video>
 <p>Transcript:</p>
 <div id="feed"></div>
 <span id="share" hidden></span><span id="p2p" hidden></span>
@@ -35,6 +35,7 @@
   let status = { state: "idle" }, currentSession = null, p2pOn = null;
 
   function setLive(on, msg) {
+    if (!on && typeof hidePlayer === "function") hidePlayer();
 
     $("state").textContent = on ? "live" : (msg || "offline");
     overlay.textContent = on ? "" : (msg || "waiting for stream…");
@@ -101,7 +102,8 @@
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       setLive(true);
-      video.play().then(() => { if (video.muted) $("unmute").style.display = "block"; }).catch(() => {});
+      video.play().catch(() => {});
+      showPlayer();
     });
     hls.on(Hls.Events.ERROR, (_, d) => {
       if (!d.fatal) return;
@@ -109,7 +111,14 @@
       retryTimer = setTimeout(startVideo, 6000);
     });
   }
-  $("unmute").onclick = () => { video.muted = false; video.play(); $("unmute").style.display = "none"; };
+  // The stream stays hidden until the viewer clicks it; that click turns the sound on.
+  let unlocked = false;
+  function showPlayer() {
+    $("gate").style.display = unlocked ? "none" : "flex";
+    video.style.display = unlocked ? "block" : "none";
+  }
+  function hidePlayer() { $("gate").style.display = "none"; video.style.display = "none"; }
+  $("gate").onclick = () => { unlocked = true; video.muted = false; video.play().catch(() => {}); showPlayer(); };
   setInterval(() => {
     const total = p2pDown + httpDown, pct = total ? Math.round(p2pDown / total * 100) : 0, mb = b => (b / 1048576).toFixed(1);
     $("p2p").textContent = total && p2pOn ? `(peers: ${peers}, from peers: ${pct}%, shared: ${mb(p2pUp)} MB)` : "";
