@@ -352,7 +352,7 @@ MOVE_INSTRUCTIONS = {
     "now": "Ask what they are aware of or feeling in this exact moment.",
     "callback": "Connect the earlier thing they said with what they are saying now.",
     "echo": "Repeat a few of their own words back as a short, pointed question.",
-    "bank": "Ask an open, personal question that helps you understand them.",
+    "open": "Ask an open, personal question that helps you understand them.",
 }
 
 
@@ -413,7 +413,7 @@ def warm_up_ai():
 
 
 def ask_ai(move, recent, older, last_question):
-    instruction = MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["bank"])
+    instruction = MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["open"])
     prompt = ("You are a calm, curious interviewer in a 24-hour live challenge where someone thinks out loud. "
               "You are not judging them. Be direct but human. The transcript may contain speech-to-text "
               "errors; ignore garbled words.\n"
@@ -692,7 +692,7 @@ async def ask(request: Request):
         data = {}
     async with ai_busy:
         try:
-            q = await run_in_threadpool(ask_ai, str(data.get("move", "bank")), str(data.get("recent", "")),
+            q = await run_in_threadpool(ask_ai, str(data.get("move", "open")), str(data.get("recent", "")),
                                         str(data.get("older", "")), str(data.get("last_question", "")))
         except Exception as e:
             print("!! AI question failed:", e)

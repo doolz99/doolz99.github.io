@@ -33,7 +33,7 @@
 
 <div id="setup">
   <h1>LiveChallenge — go live</h1>
-  <div>Stream yourself for 24 hours straight, thinking out loud, while an automated interviewer asks you questions. One person at a time.</div>
+  <div>Stream yourself for 24 hours straight, thinking out loud, while an AI interviewer asks you questions. One person at a time.</div>
   <div id="stageInfo" style="margin-top:10px;color:#aaa">Checking the stage…</div>
 
   <div class="rules">
@@ -56,7 +56,7 @@
 
   <details>
     <summary>Advanced</summary>
-    <p>The interviewer uses the stage's AI when it's on, otherwise the built-in question system.
+    <p>The interviewer's questions are written by the AI on the stage.
       To use your own Ollama on this computer instead:<br>
       URL <input id="ollamaUrl" placeholder="http://localhost:11434" size="26">
       model <input id="ollamaModel" placeholder="dolphin-mistral" size="14"></p>
@@ -253,25 +253,27 @@ function onWindowText(text) {
 // ---------------------------------------------------------------- questions
 let question = "", questionAt = 0, lastAsk = 0, lastCallback = Date.now() / 1000, asking = false;
 
-async function ask() {
+async function ask(manual = false) {
   if (asking || onBreak) return;
+  const url = $("ollamaUrl").value.trim();
+  if (!url && !stageAI) { if (manual) warn("The AI interviewer is offline right now.", 4000); return; }
+  const recent = transcript.slice(-4).map(l => l.text).join(" ");
+  if (recent.split(/\s+/).filter(Boolean).length < 4 && manual) { warn("Say a bit first - the interviewer needs something to respond to.", 4000); }
   asking = true;
   const nowS = Date.now() / 1000;
-  const hour = started ? (nowS - started) / 3600 : 0;
-  const { move, question: q0 } = LCQuestions.nextQuestion({
-    hour, wordsSinceLast: wordsSinceQuestion, silentFor: silenceStart ? nowS - silenceStart : 0,
-    recent: transcript.slice(-3).map(l => l.text).join(" "), transcript,
-    lastQuestion: question, minutesSinceCallback: (nowS - lastCallback) / 60
+  const oldPool = transcript.filter(l => nowS - l.t > 15 * 60 && l.text.split(/\s+/).length >= 6);
+  const move = LCQuestions.chooseMove({
+    hour: started ? (nowS - started) / 3600 : 0, wordsSinceLast: wordsSinceQuestion,
+    silentFor: silenceStart ? nowS - silenceStart : 0, oldLines: oldPool.length,
+    minutesSinceCallback: (nowS - lastCallback) / 60
   });
-  let q = q0;
-  const recent = transcript.slice(-4).map(l => l.text).join(" ");
-  const url = $("ollamaUrl").value.trim();
+  // An earlier line for context: from 15+ minutes ago for callbacks, otherwise anything not recent.
+  const pool = move === "callback" ? oldPool : transcript.slice(0, -6).filter(l => l.text.split(/\s+/).length >= 6);
+  const older = pool.length ? pool[Math.floor(Math.random() * pool.length)].text : "";
+  let q = null;
   if (url) {
-    q = await LCQuestions.ollamaRephrase(url, $("ollamaModel").value.trim() || "dolphin-mistral", move, recent, q0);
-  } else if (stageAI && live && recent.split(/\s+/).length >= 4) {
-    // AI on the stage laptop. Falls back to the built-in question if it's slow or offline.
-    const olderPool = transcript.slice(0, -6).filter(l => l.text.split(/\s+/).length >= 6);
-    const older = olderPool.length ? olderPool[Math.floor(Math.random() * olderPool.length)].text : "";
+    q = await LCQuestions.ollamaAsk(url, $("ollamaModel").value.trim() || "dolphin-mistral", move, recent, older, question);
+  } else if (live) {
     try {
       const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 70000);
       const r = await fetch(SRC + "/ask", {
@@ -284,10 +286,15 @@ async function ask() {
       if (d.question) q = d.question;
     } catch (e) {}
   }
-  if (move === "callback") lastCallback = nowS;
-  question = q; questionAt = performance.now(); lastAsk = nowS; wordsSinceQuestion = 0;
-  speak(q);
-  pushFeed("question", q);
+  lastAsk = Date.now() / 1000;
+  if (q && !onBreak) {
+    if (move === "callback") lastCallback = lastAsk;
+    question = q; questionAt = performance.now(); wordsSinceQuestion = 0;
+    speak(q);
+    pushFeed("question", q);
+  } else if (manual) {
+    warn("The interviewer didn't come up with a question - try again in a moment.", 4000);
+  }
   asking = false;
 }
 
@@ -535,7 +542,7 @@ $("breakBtn").onclick = () => {
   else { silenceStart = null; pushFeed("marker", "— BACK —"); }
   $("breakBtn").textContent = onBreak ? "End break" : "Break";
 };
-$("askBtn").onclick = () => ask();
+$("askBtn").onclick = () => ask(true);
 $("goBtn").onclick = goLive;
 
 // ---------------------------------------------------------------- feed + status
