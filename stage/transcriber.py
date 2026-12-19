@@ -7,7 +7,8 @@
 #   python transcriber.py medium.en auto          (run by the stage)
 #   python transcriber.py --download medium.en    (used by the installer to fetch the model)
 
-import json, queue, sys, threading, time, types
+import inspect, json, queue, sys, threading, time, types
+from pathlib import Path
 
 # Windows App Control blocks PyAV's DLL on some PCs. We feed raw audio, so PyAV is never needed.
 for _m in ("av", "av.audio", "av.audio.resampler", "av.container", "av.error"):
@@ -125,6 +126,10 @@ def main():
     threading.Thread(target=segmenter, daemon=True).start()
 
     beam = 5 if used == "graphics card" else 2
+    try:
+        hotwords_ok = ["hotwords" in inspect.signature(model.transcribe).parameters]
+    except Exception:
+        hotwords_ok = [False]
     use_vad = True
     context = ""                      # the last few sentences, so names and topics carry over
     stats = []
@@ -133,6 +138,9 @@ def main():
         t0 = time.time()
         opts = dict(language="en", beam_size=beam, condition_on_previous_text=False, without_timestamps=True,
                     initial_prompt=context[-300:] or None)
+        hw = hotwords()
+        if hw and hotwords_ok[0]:
+            opts["hotwords"] = hw                 # names to listen out for (topics, places, your own words)
         try:
             try:
                 segs, _ = model.transcribe(audio, vad_filter=use_vad,
@@ -145,6 +153,8 @@ def main():
                 print(f"(speech trimming unavailable: {str(e)[:80]})", file=sys.stderr)
                 segs = list(model.transcribe(audio, **opts)[0])
             text = " ".join(s.text.strip() for s in segs).strip()
+            lp = sum(getattr(s, "avg_logprob", 0) for s in segs) / len(segs) if segs else 0
+            nsp = max((getattr(s, "no_speech_prob", 0) for s in segs), default=0)
         except Exception as e:
             print("transcribe error:", e, file=sys.stderr)
             continue
@@ -157,7 +167,22 @@ def main():
             stats = []
         if text:
             context = (context + " " + text)[-600:]
-            say({"text": text, "secs": round(len(audio) / RATE, 1), "took": round(took, 1)})
+            say({"text": text, "secs": round(len(audio) / RATE, 1), "took": round(took, 1),
+                 "lp": round(lp, 2), "nsp": round(nsp, 2)})
+
+
+_hw = {"mtime": 0, "text": ""}
+
+
+def hotwords():
+    f = Path(__file__).resolve().parent / "hotwords.txt"
+    try:
+        m = f.stat().st_mtime
+        if m != _hw["mtime"]:
+            _hw["mtime"], _hw["text"] = m, f.read_text(encoding="utf-8").strip()[:400]
+    except Exception:
+        _hw["text"] = ""
+    return _hw["text"] or None
 
 
 if __name__ == "__main__":

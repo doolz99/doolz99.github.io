@@ -140,7 +140,7 @@
     const stick = nearBottom();
     const div = document.createElement("div");
     div.className = "ev " + e.type;
-    const label = { question: "Q: ", ghost: "(old line) ", status: "* ", chapter: "chapter: " }[e.type] || "";
+    const label = { question: "Q: ", ghost: "(old line) ", status: "* ", chapter: "chapter: ", topic: "TOPIC: " }[e.type] || "";
     div.textContent = (e.type === "marker" ? "" : tfmt(e.t) + " ") + label + e.text;
     feedEl.appendChild(div);
     while (feedEl.childElementCount > 600) feedEl.firstChild.remove();

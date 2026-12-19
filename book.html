@@ -15,6 +15,13 @@
   #book .cover { display: block; max-width: 100%; max-height: 70mm; margin: 0 0 5mm; }
   #book p { margin: 0 0 2.4mm; text-align: justify; }
   #book p.q { font-style: italic; }
+  #book h3 { font-size: 12.5pt; font-weight: bold; margin: 6mm 0 2mm; break-after: avoid; }
+  #book .toc { break-after: page; }
+  #book .toc h2 { text-align: center; margin-bottom: 6mm; }
+  #book .toc p { text-align: left; margin: 0 0 1mm; }
+  #book .toc p.th { margin-top: 3mm; }
+  #book .toc p.tt { padding-left: 6mm; color: #333; }
+  #book .toc a { color: inherit; text-decoration: none; }
   #book p.mark { text-align: center; color: #666; font-size: 9pt; letter-spacing: 1px; }
   #book section { margin-top: 14mm; }
   @page { size: 150mm 186mm; margin: 16mm 15mm 16mm;
@@ -70,17 +77,31 @@
       else h.paras.push({ kind: "p", text: e.text.trim() });
       lastT = e.t;
     } else if (e.type === "question") { h.paras.push({ kind: "q", text: "Q: " + e.text }); lastT = 0; }
+    else if (e.type === "topic" && e.text !== "(end of topic)") {
+      const off = e.t - start;
+      h.paras.push({ kind: "topic", text: e.text, when: `${Math.floor(off / 3600)}:${String(Math.floor(off % 3600 / 60)).padStart(2, "0")}` });
+      lastT = 0;
+    }
     else if (e.type === "marker" && /SILENCE/.test(e.text)) { h.paras.push({ kind: "mark", text: e.text }); lastT = 0; }
   }
   const words = events.filter(e => e.type === "caption").reduce((n, e) => n + e.text.split(/\s+/).filter(Boolean).length, 0);
   const date = new Date(run.started).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });
 
   let html = `<div class="title"><h1>${esc(run.name)}</h1><p class="sub">LiveChallenge · ${date} · ${fmtDur(run.duration)} · ${words.toLocaleString()} words</p></div>`;
+  // contents: every hour and the topics named in it
+  let toc = `<div class="toc"><h2>Contents</h2>`, tn = 0;
   for (const h of hours) {
     const c = titles[h.hour];
-    html += `<section><h2>Hour ${h.hour}</h2>${c && c.title && c.title !== "untitled" ? `<p class="ct">${esc(c.title)}</p>` : ""}`;
+    toc += `<p class="th"><a href="#h${h.hour}">Hour ${h.hour}${c && c.title && c.title !== "untitled" ? " · " + esc(c.title) : ""}</a></p>`;
+    for (const p of h.paras) if (p.kind === "topic") toc += `<p class="tt"><a href="#t${++tn}">${esc(p.text)} <span style="color:#888">(${p.when})</span></a></p>`;
+  }
+  html += toc + "</div>";
+  tn = 0;
+  for (const h of hours) {
+    const c = titles[h.hour];
+    html += `<section id="h${h.hour}"><h2>Hour ${h.hour}</h2>${c && c.title && c.title !== "untitled" ? `<p class="ct">${esc(c.title)}</p>` : ""}`;
     if (c && c.cover && src) html += `<img class="cover" alt="" src="${esc(src.replace(/\/+$/, ""))}/pic/${encodeURIComponent(id)}/cover_${String(h.hour).padStart(2, "0")}.jpg" onerror="this.remove()">`;
-    html += h.paras.map(p => `<p class="${p.kind}">${esc(p.text)}</p>`).join("") + "</section>";
+    html += h.paras.map(p => p.kind === "topic" ? `<h3 id="t${++tn}">${esc(p.text)}</h3>` : `<p class="${p.kind}">${esc(p.text)}</p>`).join("") + "</section>";
   }
   $("book").innerHTML = html; $("book").style.display = "block";
   // the name goes in the top corner of every printed page
@@ -98,7 +119,7 @@
     for (const h of hours) {
       const c = titles[h.hour];
       out += `\r\n\r\n${"=".repeat(40)}\r\nHOUR ${h.hour}${c && c.title && c.title !== "untitled" ? " - " + c.title : ""}\r\n${"=".repeat(40)}\r\n\r\n`;
-      out += h.paras.map(p => p.kind === "mark" ? "        " + p.text : wrap(p.text)).join("\r\n\r\n");
+      out += h.paras.map(p => p.kind === "mark" ? "        " + p.text : p.kind === "topic" ? `--- ${p.text.toUpperCase()} ---` : wrap(p.text)).join("\r\n\r\n");
     }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([out + "\r\n"], { type: "text/plain" }));

@@ -273,7 +273,7 @@ def status_dict():
     counted = (s.last_data if s.state == "grace" else now()) - s.started
     return {"state": s.state, "name": s.name, "session_id": s.id, "started": s.started,
             "elapsed": counted, "target": TARGET_SECONDS, "text_viewers": len(subscribers), "ai": ai_ok,
-            "p2p": SETTINGS["p2p"], "captions": captions_ok}
+            "p2p": SETTINGS["p2p"], "captions": captions_ok, "topic": getattr(s, "topic", "")}
 
 
 def remove_dir(path: Path):
@@ -422,21 +422,34 @@ ai_ok = False                    # model installed and Ollama answering
 ai_busy = asyncio.Lock()
 
 MOVE_INSTRUCTIONS = {
-    "deepen": "Ask why, or what is underneath what they just said.",
-    "concrete": "Ask for one specific, concrete example of what they just said.",
-    "now": "Ask what they are aware of or feeling in this exact moment.",
-    "callback": "Connect the earlier thing they said with what they are saying now.",
-    "echo": "Repeat a few of their own words back as a short, pointed question.",
-    "open": "Ask an open, personal question that helps you understand them.",
+    "deepen": "Ask why, or what is underneath the main thing they have been talking about.",
+    "concrete": "Ask for one specific, concrete example or memory of the main thing they have been talking about.",
+    "theme": "They keep coming back to the recurring words listed. Ask about that pattern - why it keeps coming up.",
+    "callback": "Connect the earlier thing they said with what they are talking about now.",
+    "topic": "They just started a new topic (named above). Ask an opening question that gets them going on it.",
+    "stuck": "They have been going quiet a lot (see the facts). Gently ask what is getting in the way, or offer a fresh way in.",
+    "open": "Ask an open, personal question that follows on from what they have been saying.",
 }
 
 
 def ollama_call(path, body=None, timeout=10):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(OLLAMA + path, data=data, method="POST" if data else "GET",
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
+    if body is not None and path == "/api/generate":
+        body = {**body, "think": False}          # Qwen3 and other 'thinking' models: answer straight away
+    for attempt in (0, 1):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(OLLAMA + path, data=data, method="POST" if data else "GET",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                out = json.loads(r.read() or b"{}")
+            if isinstance(out.get("response"), str):
+                out["response"] = re.sub(r"(?s)<think>.*?(</think>|$)", "", out["response"]).strip()
+            return out
+        except urllib.error.HTTPError as e:
+            if attempt == 0 and body and "think" in body and e.code == 400:
+                body = {k: v for k, v in body.items() if k != "think"}   # older models don't know the setting
+                continue
+            raise
 
 
 def check_ai():
@@ -487,22 +500,93 @@ def warm_up_ai():
         pass
 
 
-def ask_ai(move, recent, older, last_question):
-    instruction = MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["open"])
-    prompt = ("You are a calm, curious interviewer in a 24-hour live challenge where someone thinks out loud. "
-              "You are not judging them. Be direct but human. The transcript may contain speech-to-text "
-              "errors; ignore garbled words.\n"
-              f'Recent speech: "{recent[-900:]}"\n'
-              + (f'Something they said earlier: "{older[-300:]}"\n' if older else "")
+def content_words(text):
+    return [w for w in re.findall(r"[a-z']{3,}", text.lower()) if w not in VERY_COMMON and w not in NOT_NAMES
+            and not w.endswith("'s")]
+
+
+def interview_context(s, silent_for=0, long_silences=0):
+    """Everything the interviewer bases its question on - all from what was said, nothing from the clock."""
+    t = now()
+    lines = getattr(s, "lines", [])
+    good = [l for l in lines if l[2]]                       # only lines Whisper was sure about
+    recent = [l for l in good if t - l[0] < 480]
+    if sum(len(l[1].split()) for l in recent) < 15:          # not enough sure lines: use everything recent
+        recent = [l for l in lines if t - l[0] < 480]
+    recent_text = " ".join(l[1] for l in recent)[-1500:]
+    since_q = [l for l in lines if l[0] > s.last_question_at]
+    words_since_q = sum(len(l[1].split()) for l in since_q)
+    counts = {}
+    for l in good:
+        if t - l[0] < 900:
+            for w in content_words(l[1]):
+                counts[w] = counts.get(w, 0) + 1
+    repeated = [w for w, n in sorted(counts.items(), key=lambda x: -x[1]) if n >= 3][:5]
+    callback = ""
+    now_words = set(w for l in good if t - l[0] < 180 for w in content_words(l[1]) if len(w) >= 5)
+    old = [l for l in good if t - l[0] > 900 and now_words & set(content_words(l[1]))]
+    if old:
+        callback = old[int(t) % len(old)][1]
+    topic = getattr(s, "topic", "")
+    topic_fresh = bool(topic) and t - getattr(s, "topic_at", 0) < 240 and s.last_question_at < getattr(s, "topic_at", 0)
+    return {"recent": recent_text, "words_since_q": words_since_q, "repeated": repeated, "callback": callback,
+            "topic": topic, "topic_fresh": topic_fresh, "silent_for": silent_for, "long_silences": long_silences}
+
+
+def choose_move(c, last_move):
+    w = {"open": 1, "deepen": 2, "concrete": 1}
+    if c["words_since_q"] >= 60:
+        w["deepen"] += 3; w["concrete"] += 2
+    if c["words_since_q"] < 12:
+        w["open"] += 2; w["deepen"] = 0; w["concrete"] = 0
+    if c["repeated"]:
+        w["theme"] = 4
+    if c["callback"]:
+        w["callback"] = 4
+    if c["topic_fresh"]:
+        w["topic"] = 8
+    if c["long_silences"] >= 2 or c["silent_for"] >= 30:
+        w["stuck"] = 5
+    if last_move in w and len(w) > 1:
+        w[last_move] = 0                                     # don't ask the same kind twice in a row
+    total = sum(w.values()) or 1
+    r = secrets.randbelow(10_000) / 10_000 * total
+    for k, v in w.items():
+        r -= v
+        if r <= 0:
+            return k
+    return "open"
+
+
+def ask_ai(move, c, last_question):
+    facts = []
+    if c["topic"]:
+        facts.append(f'The topic they chose: "{c["topic"]}"')
+    if c["repeated"]:
+        facts.append("Words they keep repeating: " + ", ".join(c["repeated"]))
+    if c["long_silences"]:
+        facts.append(f"They have gone quiet for 30+ seconds {c['long_silences']} times in the last 15 minutes")
+    if c["silent_for"] >= 20:
+        facts.append(f"They have been silent for {int(c['silent_for'])} seconds right now")
+    prompt = ("You are a calm, curious interviewer in a live challenge where someone thinks out loud for 24 hours. "
+              "You are not judging them. Be direct but human.\n"
+              "IMPORTANT: the transcript comes from speech recognition and has mistakes. Respond to the overall gist, "
+              "never to a single odd word. Do not quote their words back unless they appear in the repeated-words "
+              "list. If you are unsure what they meant, you may say 'it sounded like...'.\n"
+              + (f'What they have been saying lately: "{c["recent"]}"\n' if c["recent"] else "")
+              + (f'Something they said much earlier that connects: "{c["callback"][-300:]}"\n' if move == "callback" and c["callback"] else "")
+              + ("Facts: " + "; ".join(facts) + "\n" if facts else "")
               + (f'Do NOT repeat this previous question: "{last_question}"\n' if last_question else "")
-              + f"{instruction}\nReply with exactly ONE short question. No preamble, no explanation, no quotes.")
+              + MOVE_INSTRUCTIONS.get(move, MOVE_INSTRUCTIONS["open"])
+              + "\nReply with exactly ONE short question (under 20 words). No preamble, no explanation, no quotes.")
     out = ollama_call("/api/generate", {
         "model": AI_MODEL, "prompt": prompt, "stream": False, "keep_alive": "60m",
-        "options": {"num_predict": 48, "temperature": 0.8},
+        "options": {"num_predict": 60, "temperature": 0.8},
     }, timeout=CFG["ai_timeout_seconds"])
-    line = next((l.strip() for l in (out.get("response") or "").splitlines() if l.strip()), "")
+    resp = re.sub(r"(?s)<think>.*?(</think>|$)", "", out.get("response") or "")
+    line = next((l.strip() for l in resp.splitlines() if l.strip()), "")
     line = re.sub(r"^(question|follow-?up question|q)\s*[:\-]\s*", "", line, flags=re.I)
-    line = line.strip("\"'` ")
+    line = line.strip("\"'` *")
     return line[:240]
 
 
@@ -614,7 +698,8 @@ def start_transcriber():
                 captions_ok = True
                 print(f"Live captions: Whisper {msg.get('model')} ready ({msg.get('device')}).")
             elif msg.get("text") and MAIN_LOOP:
-                asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"]), MAIN_LOOP)
+                sure = msg.get("lp") is None or (msg.get("lp", 0) > -0.9 and msg.get("nsp", 0) < 0.6)
+                asyncio.run_coroutine_threadsafe(on_server_caption(msg["text"], sure), MAIN_LOOP)
         captions_ok = False
         print("!! Live captions stopped - streamers' browsers will take over.")
         if MAIN_LOOP:
@@ -647,7 +732,59 @@ async def tell_streamer(msg):
             pass
 
 
-async def on_server_caption(text):
+TOPIC_ALONE = re.compile(r"^\W*(?:(?:ok(?:ay)?|so|right|alright)\W+){0,2}(?:new\s+)?topic\W*$", re.I)
+TOPIC_CMD = re.compile(r"(?:^|[.!?]\s+)(?:(?:ok(?:ay)?|so|right|alright)[,.]?\s+){0,2}(?:new\s+)?topic\s*(?:is\s*)?[,.:;-]?\s+([^.!?]{1,40}?)\s*(?:[.!?]|$)", re.I)
+END_TOPIC = re.compile(r"(?:^|[.!?]\s+)(?:end|no|close|stop)\s+(?:the\s+)?topic\b[.!?]?", re.I)
+
+
+def split_topic(text):
+    """'Topic, Bob.' -> ('Bob', rest of the text). 'End topic' -> ('', rest). Otherwise (None, text)."""
+    m = END_TOPIC.search(text)
+    if m:
+        return "", (text[:m.start()] + " " + text[m.end():]).strip()
+    m = TOPIC_CMD.search(text)
+    if m:
+        name = m.group(1).strip(" ,;:-'\"")
+        if name and len(name.split()) <= 6:
+            name = name[0].upper() + name[1:]
+            return name, (text[:m.start()] + " " + text[m.end():]).strip()
+    return None, text
+
+
+def set_topic(s, name, from_streamer=False):
+    s.topic, s.topic_at = name, now()
+    s.topics = getattr(s, "topics", []) + ([name] if name else [])
+    add_feed_event(s, "topic", name or "(end of topic)")
+    print(f"== topic: {name or '(ended)'}")
+    write_hotwords(s)
+    if not from_streamer:
+        asyncio.create_task(tell_streamer({"topic": name}))
+
+
+def remember_line(s, text, sure=True):
+    s.lines = (getattr(s, "lines", []) + [(now(), text, sure)])[-600:]
+
+
+def write_hotwords(s):
+    """Names Whisper should listen out for: topics, names that got pictures this run, and mywords.txt."""
+    words = list(dict.fromkeys(getattr(s, "topics", [])[::-1]))
+    words += [k.split(":", 1)[1] for k in getattr(s, "pile_counts", {}) if k.startswith("name:") and
+              (LIB.get(k) or {}).get("pics") and not k.split(":", 1)[1].islower()]
+    try:
+        words += [l.split("=")[0].strip() for l in (STAGE / "mywords.txt").read_text(encoding="utf-8").splitlines()
+                  if l.strip() and not l.startswith("#")]
+    except Exception:
+        pass
+    text = ", ".join(dict.fromkeys(w for w in words if w))[:400]
+    try:
+        f = STAGE / "hotwords.txt"
+        if not f.exists() or f.read_text(encoding="utf-8") != text:
+            f.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def on_server_caption(text, sure=True):
     s = current
     text = text.strip()
     if not s or not text or CAPTION_JUNK.match(text):
@@ -657,9 +794,24 @@ async def on_server_caption(text):
         w = _words(text)
         if w and len(w & _words(s.last_question)) / len(w) > 0.6:
             return
+    if TOPIC_ALONE.match(text):                       # "Topic." ... pause ... "Bob." arrives as the next phrase
+        s.topic_pending = now()
+        return
+    if now() - getattr(s, "topic_pending", 0) < 12:
+        s.topic_pending = 0
+        first = re.split(r"[.!?]", text, 1)
+        if first[0].strip() and len(first[0].split()) <= 6:
+            text = "Topic, " + text
+    topic, text = split_topic(text)
+    if topic is not None:
+        set_topic(s, topic)
+    if not text or CAPTION_JUNK.match(text):
+        return
+    remember_line(s, text, sure)
     add_feed_event(s, "caption", text)
-    await tell_streamer({"caption": text})
-    await pictures_from_text(s, text)
+    await tell_streamer({"caption": text, "sure": sure})
+    if sure or len(text.split()) > 3:
+        await pictures_from_text(s, text)
 
 
 async def pictures_from_text(s, text):
@@ -1863,7 +2015,7 @@ async def past():
 
 # ---------- live transcript feed
 
-FEED_TYPES = {"caption", "question", "ghost", "marker", "status", "chapter", "image"}
+FEED_TYPES = {"caption", "question", "ghost", "marker", "status", "chapter", "image", "topic"}
 feed_history = deque(maxlen=400)
 feed_seq = 0
 subscribers = set()
@@ -1901,6 +2053,11 @@ async def feed_post(request: Request):
         return JSONResponse({"error": "bad event"}, status_code=400)
     if kind == "question":
         s.last_question, s.last_question_at = text, now()
+    if kind == "topic":                                   # browser captions spotted "Topic, ..." on the streamer's side
+        set_topic(s, "" if text == "(end of topic)" else text[:60], from_streamer=True)
+        return {"ok": True}
+    if kind == "caption":
+        remember_line(s, text)
     add_feed_event(s, kind, text)
     return {"ok": True}
 
@@ -1933,12 +2090,20 @@ async def ask(request: Request):
         data = {}
     async with ai_busy:
         try:
-            q = await run_in_threadpool(ask_ai, str(data.get("move", "open")), str(data.get("recent", "")),
-                                        str(data.get("older", "")), str(data.get("last_question", "")))
+            def num(k):
+                try:
+                    return float(data.get(k) or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+            c = interview_context(s, num("silent_for"), int(num("long_silences")))
+            move = choose_move(c, getattr(s, "last_move", ""))
+            q = await run_in_threadpool(ask_ai, move, c, str(data.get("last_question", "")) or s.last_question)
+            s.last_move = move
+            print(f"== question ({move}): {q}")
         except Exception as e:
             print("!! AI question failed:", e)
             return {"fallback": True, "reason": "error"}
-    return {"question": q} if q else {"fallback": True, "reason": "empty"}
+    return {"question": q, "move": move} if q else {"fallback": True, "reason": "empty"}
 
 
 @app.post("/tts")
