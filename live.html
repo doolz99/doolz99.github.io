@@ -9,7 +9,7 @@
   .sheet { background: #fff; border: 1px solid #bbb; box-shadow: 3px 4px 0 rgba(0,0,0,.15); padding: 22px 34px 14px;
            margin: 0 0 18px; font-size: 16px; line-height: 1.45; min-height: 300px; display: flex; flex-direction: column; }
   .sheet .hd { display: flex; justify-content: space-between; font-size: 11px; color: #777; margin-bottom: 12px; }
-  .sheet .ft { margin-top: auto; padding-top: 10px; text-align: center; font-size: 11px; color: #777; }
+  .sheet .ft { margin-top: auto; padding-top: 10px; text-align: center; font-size: 11px; color: #777; white-space: pre; }
   .sheet h2 { font-weight: normal; font-size: 24px; margin: 4px 0 2px; }
   .sheet .ct { color: #555; font-size: 13px; margin: 0 0 10px; }
   .sheet h3 { font-size: 17px; margin: 12px 0 6px; }
@@ -150,7 +150,7 @@
       el.innerHTML = `<div class="hd"><span>LiveChallenge · ${esc(status.name || "")}</span><span>Hour ${hour}</span></div>` +
         `<div class="body"></div><div class="ft">${n}</div>`;
       pagesEl.appendChild(el);
-      sh = { el, body: el.querySelector(".body"), hour, words: 0, lastP: null };
+      sh = { el, body: el.querySelector(".body"), foot: el.querySelector(".ft"), n, hour, words: 0, lastP: null, t0: null, t1: null };
       if (!sheets.length || sheets[sheets.length - 1].hour !== hour) {
         sh.body.insertAdjacentHTML("beforeend", `<h2>Hour ${hour}</h2><p class="ct" data-hour="${hour}">${esc(chapterTitles[hour] || "")}</p>`);
       }
@@ -158,10 +158,22 @@
     }
     return sh;
   }
+  const clk = x => { x = Math.max(0, Math.floor(x - runStart)); return `${Math.floor(x / 3600)}:${String(Math.floor(x % 3600 / 60)).padStart(2, "0")}:${String(x % 60).padStart(2, "0")}`; };
+  function stamp(sh, t) {                          // the page's time span, at its foot
+    if (sh.t0 === null) sh.t0 = t; sh.t1 = t;
+    const a = clk(sh.t0), b = clk(sh.t1);
+    sh.foot.textContent = `${sh.n}   ·   ${a === b ? a : a + " – " + b}`;
+  }
   function addToPages(e) {
     const key = e.t + "|" + e.type + "|" + e.text;
     if (seen.has(key)) return; seen.add(key);
     if (!runStart) runStart = e.t;
+    const r = addToPages2(e);
+    const sh = sheets[sheets.length - 1];
+    if (sh && ["caption", "question", "topic"].includes(e.type)) stamp(sh, e.t);
+    return r;
+  }
+  function addToPages2(e) {
     const hour = Math.min(24, Math.max(1, Math.floor((e.t - runStart) / 3600) + 1));
     if (e.type === "chapter") {                       // "Hour 3: title" -> fill in that hour's subtitle
       const m = String(e.text).match(/^\s*hour\s*(\d+)\s*[:-]\s*(.+)$/i);

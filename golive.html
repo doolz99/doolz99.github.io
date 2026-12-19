@@ -583,19 +583,27 @@ function settle() {
     const carry = [];
     if (lines && line > 0) {                                     // split a paragraph across the page break
       const bl = page.blocks[block];
-      carry.push({ type: bl.type === "q" ? "p" : bl.type, text: lines.slice(line).join(" ").replace(/^Q: /, "") });
+      carry.push({ type: bl.type === "q" ? "p" : bl.type, text: lines.slice(line).join(" ").replace(/^Q: /, ""), t0: bl.t1, t1: bl.t1 });
       bl.text = (bl.type === "q" ? lines.slice(0, line).join(" ").replace(/^Q: /, "") : lines.slice(0, line).join(" "));
       carry.push(...page.blocks.splice(block + 1));
     } else carry.push(...page.blocks.splice(block));
     turnPage(carry);
   }
 }
+function runNow() { return started ? Date.now() / 1000 - started : 0; }
 function addToPage(type, text) {
   if (!text) return;
-  const last = page.blocks[page.blocks.length - 1];
-  if (type === "p" && last && last.type === "p" && last.text.length < 420) last.text += " " + text;
-  else page.blocks.push({ type, text });
+  const last = page.blocks[page.blocks.length - 1], t = runNow();
+  if (type === "p" && last && last.type === "p" && last.text.length < 420) { last.text += " " + text; last.t1 = t; }
+  else page.blocks.push({ type, text, t0: t, t1: t });
   settle();
+}
+function pageSpan(pg) {                              // run-clock times of the first and last words on a page
+  const ts = pg.blocks.filter(b => b.t0 !== undefined && b.type !== "img");
+  if (!ts.length) return "";
+  const a = Math.min(...ts.map(b => b.t0)), b = Math.max(...ts.map(b => b.t1));
+  const f = x => { x = Math.floor(x); return `${Math.floor(x / 3600)}:${String(Math.floor(x % 3600 / 60)).padStart(2, "0")}:${String(x % 60).padStart(2, "0")}`; };
+  return f(a) === f(b) ? f(a) : `${f(a)} – ${f(b)}`;
 }
 function startChapter(n) { turnPage([], n); }
 async function maybeIllustrate(text) {
@@ -626,7 +634,9 @@ function drawPage(pg, offsetX, alpha) {
   ctx.font = F(11); ctx.fillStyle = "#777";
   ctx.fillText(`LiveChallenge · ${name}`, PAGE.x + PAGE.m, PAGE.y + 20);
   ctx.textAlign = "right"; ctx.fillText(`Hour ${pg.chapter}`, PAGE.x + PAGE.w - PAGE.m, PAGE.y + 20);
-  ctx.textAlign = "center"; ctx.font = F(12); ctx.fillText(String(pg.num), PAGE.x + PAGE.w / 2, PAGE.y + PAGE.h - 14);
+  const span = pageSpan(pg);
+  ctx.textAlign = "center"; ctx.font = F(11); ctx.fillStyle = "#666";
+  ctx.fillText(span ? `${pg.num}   ·   ${span}` : String(pg.num), PAGE.x + PAGE.w / 2, PAGE.y + PAGE.h - 14);
   ctx.textAlign = "left"; ctx.fillStyle = "#000";
   for (const it of items) {
     if (it.kind === "img") {
