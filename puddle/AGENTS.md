@@ -4,8 +4,10 @@ A short animated film made in three.js, played at rotted.org/puddle. The maker d
 English and is not a programmer: keep explanations short and plain, and show the result.
 
 ## Files (this folder only — don't touch the rest of the site)
-- `index.html` — the page: the film's stage, Play/Pause, Replay, Sound, scrubber, Slow-mo, Fullscreen.
-- `viewer.js` — starts the film and wires fullscreen (F key, Space = play/pause).
+- `index.html` — the page, deliberately plain (browser-default text and buttons on black, heading "movie"):
+  the film's stage plus Play/Pause and Fullscreen. film.js also needs the hidden Replay, Sound, scrubber,
+  time and Slow-mo elements and the hidden #pal/#grad divs, so keep them in the page.
+- `viewer.js` — starts the film paused; the first Play also turns the sound on. Fullscreen (F key, Space = play/pause).
 - `film.js` — the whole film: models, animation, cameras, effects, sound. Almost every change goes here.
 - `director.js` — a settings/undo layer the film is built on. Rarely needs changing.
 There is no build step: plain ES modules, three.js 0.160 from a CDN (see the import map in index.html).

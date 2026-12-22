@@ -1,6 +1,12 @@
-// viewer.js — the rotted.org player: starts the film and wires fullscreen. No editing here.
+// viewer.js — the rotted.org player: starts the film (paused) and wires Play and fullscreen. No editing here.
 import { start } from './film.js';
-start({});
+start({ playing: false });
+
+// The film starts paused, and the first Play also turns the sound on (there's no Sound button).
+document.getElementById('play').addEventListener('click', () => setTimeout(() => {
+  const s = document.getElementById('snd');
+  if (document.getElementById('play').textContent === 'Pause' && s.textContent === 'Sound off') s.click();
+}, 0));
 
 // ---- fullscreen ----
 // Real fullscreen where the viewer allows it. Where it doesn't (inside Claude's panel), "solo" mode hides
