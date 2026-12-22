@@ -19,7 +19,7 @@ body{margin:0;background:#000}
 .frame.grain::after{content:"";position:absolute;inset:0;pointer-events:none;opacity:.35;mix-blend-mode:multiply;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E")}
 .ctl{padding:8px 0}
 #replay,#snd,#time,.ctl label{display:none}
-.ctl{display:flex;flex-wrap:wrap;gap:6px}#scrub{display:block;order:-1;flex:0 0 100%;margin:0}
+.ctl{display:flex;flex-wrap:wrap;gap:6px}#loopMark{order:-1;flex:0 0 100%;position:relative;height:4px;margin-top:-4px}#loopMark span{position:absolute;top:0;height:4px;background:#e0505a;display:none}#scrub{display:block;order:-1;flex:0 0 100%;margin:0}
 #agentIn{display:block;width:100%;box-sizing:border-box}
 #agentOut{display:block}
 .chip,.codepend,.coderow{margin-top:6px}
@@ -37,10 +37,10 @@ body.solo .stage{position:relative;width:min(100%,calc(100vh*16/9));margin:0 aut
 <div class="stage" id="stage"><div class="frame" id="frame"><canvas id="c"></canvas><div id="fade"></div><div id="shotlbl"></div></div>
 <div class="ctl">
 <button id="play" class="on">Pause</button><button id="replay">Replay</button><button id="snd">Sound off</button>
-<input id="scrub" type="range" min="0" max="104" step="0.01" value="0" aria-label="Scrub through the shot">
+<input id="scrub" type="range" min="0" max="104" step="0.01" value="0" aria-label="Timeline"><div id="loopMark" aria-hidden="true"><span></span></div>
 <span id="time">0.0s</span>
 <label><input id="slow" type="checkbox"> Slow-mo ¼×</label>
-<button id="popout" hidden>Open in new tab</button><button id="full">Fullscreen</button>
+<button id="popout" hidden>Open in new tab</button><button id="full">Fullscreen</button><button id="loopBtn">Loop from here</button>
 </div></div>
 <div hidden><div class="pal" id="pal"></div><div class="pal" id="grad"></div></div>
 </div>

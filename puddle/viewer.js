@@ -1,6 +1,7 @@
 // viewer.js — the rotted.org player: starts the film (paused) and wires Play and fullscreen. No editing here.
 import { start } from './film.js';
 start({ playing: false });
+import('./loop.js');
 
 // The film starts paused, and the first Play also turns the sound on (there's no Sound button).
 document.getElementById('play').addEventListener('click', () => setTimeout(() => {

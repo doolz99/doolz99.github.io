@@ -8,6 +8,7 @@ English and is not a programmer: keep explanations short and plain, and show the
   the film's stage plus Play/Pause and Fullscreen. film.js also needs the hidden Replay, Sound, scrubber,
   time and Slow-mo elements and the hidden #pal/#grad divs, so keep them in the page.
 - `viewer.js` — starts the film paused; the first Play also turns the sound on. Fullscreen (F key, Space = play/pause).
+- `loop.js` — the loop button ("Loop from here" → "Loop to here" → "Stop loop") and the red loop mark under the timeline.
 - `film.js` — the whole film: models, animation, cameras, effects, sound. Almost every change goes here.
 - `director.js` — a settings/undo layer the film is built on. Rarely needs changing.
 There is no build step: plain ES modules, three.js 0.160 from a CDN (see the import map in index.html).
