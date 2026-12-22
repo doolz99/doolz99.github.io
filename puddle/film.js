@@ -667,7 +667,7 @@ function render(t){
  const cu=ss(0,DUR,t);cam.position.set(0,.32,1);cam.lookAt(-6,36,-800);
  $('fade').style.opacity=1-ss(0,1,t);
  shot2(t);{const sa=shotAt(t);$('shotlbl').textContent=sa?'Shot '+(sa.shot.i+1)+' · '+sa.shot.id:'';}closeShots(t);underwater(t);burstFX(t);if(t>=T3)ground.material.uniforms.cp.value.set(PX+60,0,FZC);else ground.material.uniforms.cp.value.set(0,.32,1);
- headFX(t);douseFX(t);dAssetFrame(t);extrasFrame(t);const hz=heatAmt(t);if(hz>.001){HMAT.uniforms.time.value=t;HMAT.uniforms.amt.value=hz;
+ headFX(t);douseFX(t);if(PREVIEW)try{PREVIEW(t)}catch(e){console.error('preview',e)}dAssetFrame(t);extrasFrame(t);const hz=heatAmt(t);if(hz>.001){HMAT.uniforms.time.value=t;HMAT.uniforms.amt.value=hz;
 {const d=new THREE.Vector3();cam.getWorldDirection(d);d.y=0;if(d.lengthSq()<1e-6)d.set(0,0,-1);d.normalize();const far=cam.position.clone().addScaledVector(d,5000);far.y=0;far.project(cam);HMAT.uniforms.hy.value=cl(far.y*.5+.5,-.5,1.5)}
   R.setRenderTarget(HRT);R.render(scene,cam);R.setRenderTarget(null);R.render(HSC,HCAM)}
  else R.render(scene,cam);
@@ -681,7 +681,7 @@ $('play').addEventListener('click',()=>{playing=!playing;sync()});
 $('replay').addEventListener('click',()=>{t=0;playing=true;sync()});
 $('scrub').addEventListener('input',e=>{t=+e.target.value;SND.prev=-1;sync()});
 let LOOP=null;
-let ERRSEEN=false,LISTEN=null;function report(e,where){if(ERRSEEN)return;ERRSEEN=true;playing=false;try{sync()}catch(_){}if(ctx.onError)ctx.onError(e,where,t)}
+let ERRSEEN=false,LISTEN=null,PREVIEW=null;function report(e,where){if(ERRSEEN)return;ERRSEEN=true;playing=false;try{sync()}catch(_){}if(ctx.onError)ctx.onError(e,where,t)}
 function loop(now){if(ctx.signal&&ctx.signal.aborted)return;try{const dt=Math.min(.1,(now-last)/1000);last=now;if(playing){t+=dt*(LISTEN?1:$('slow').checked?.25:1);if(LOOP&&(t>LOOP[1]||t<LOOP[0])){t=LOOP[0];SND.prev=-1}if(t>=DUR)t=0}render(t);sndFrame(t,playing);sync()}catch(e){report(e,'playing')}requestAnimationFrame(loop)}
 //@section sound — sound setup: layers, buses, synth helpers, sound FX
 // ===== sound: everything is synthesised live and driven by the timeline =====
@@ -871,7 +871,15 @@ async function listen(a,b){
  try{SND.lp.disconnect(all);for(const k of SND_BUSES)SND.B[k].disconnect(bus[k])}catch(e){}try{render(t);sync()}catch(e){}
  return{from:a,to:b,frames,log}}
 const RC=new THREE.Raycaster();RC.params.Line={threshold:.15};
-const HANDLE={director:window.director,
+// where things are: for planning (bounding boxes of the flea, string guy, puddle, and the camera)
+const _bx=new THREE.Box3(),r2=v=>[+v.x.toFixed(2),+v.y.toFixed(2),+v.z.toFixed(2)];
+function boxOf(name){let objs;try{objs=FILM_TARGETS[name]()}catch(e){return null}_bx.makeEmpty();for(const o of objs){let v=true;for(let q=o;q;q=q.parent)if(!q.visible){v=false;break}if(v)_bx.expandByObject(o)}
+ if(_bx.isEmpty())return null;const c=V(),z=V();_bx.getCenter(c);_bx.getSize(z);return{centre:r2(c),size:r2(z)}}
+function probe(times){const t0=t,out=[];for(const x of times){t=x;render(x);cam.updateMatrixWorld();const d=cam.getWorldDirection(V());
+  out.push({t:+x.toFixed(2),shot:(shotAt(x)||{}).id,camera:{pos:r2(cam.position),looking:r2(d),fov:+cam.fov.toFixed(1)},flea:boxOf('flea'),stringGuy:boxOf('creature'),puddle:boxOf('puddle')})}
+ t=t0;SND.prev=-1;render(t0);return out}
+function groundAt(nx,ny){RC.setFromCamera({x:nx,y:ny},cam);const o=V();return RC.ray.intersectPlane(new THREE.Plane(V(0,1,0),0),o)&&o.distanceTo(cam.position)<400?[+o.x.toFixed(2),+o.z.toFixed(2)]:null}
+const HANDLE={director:window.director,THREE,scene,cam,probe,ground:groundAt,setPreview(f){PREVIEW=f;try{render(t)}catch(e){}},
  time:()=>t,isPlaying:()=>playing,listen,soundOn:()=>SND.on,setSound(b){if(!!b!==SND.on)sndToggle()},
  stop(){playing=false;try{SND.ctx&&SND.ctx.close()}catch(e){}try{R.dispose();R.forceContextLoss()}catch(e){}},
  test(times){const t0=t;let at=t0;try{for(const x of times){at=x;t=x;render(x)}t=t0;SND.prev=-1;render(t0);return null}catch(e){t=t0;try{render(t0)}catch(_){}return{error:e,at:+at.toFixed(2)}}},
